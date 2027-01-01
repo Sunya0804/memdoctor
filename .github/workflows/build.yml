@@ -1,0 +1,25 @@
+# main에 올라온 코드를 시험하고 MemDoctor.exe를 만든다. 서명은 여기서 하지 않는다 (개인 키는 GitHub에 두지 않는다).
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: 시험
+        shell: pwsh
+        run: ./tests/backend/run-tests.ps1 -Parts 3
+      - name: 빌드
+        shell: pwsh
+        run: ./build.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MemDoctor
+          path: dist/MemDoctor.exe
+          if-no-files-found: error
