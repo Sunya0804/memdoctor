@@ -13,6 +13,7 @@ namespace MemDoctor
         public List<GpuInfo> Gpus = new List<GpuInfo>();
         public NetworkInfo Network = new NetworkInfo();
         public StorageInfo Storage = new StorageInfo();
+        public List<ProgramUsage> Programs;      // null이면 첫 표본을 기다리는 중("측정 중"), CPU·메모리·디스크 각 상위 10개의 합집합
         public SystemSummary System = new SystemSummary();
         public List<string> Errors = new List<string>(); // 섹션 단위로 실패한 수집 ("GPU: ..." 형식). 다른 섹션 값은 정상일 수 있음
         public double CollectMilliseconds;      // 이번 Sample()에 걸린 시간
@@ -105,6 +106,16 @@ namespace MemDoctor
         public double SendBps, ReceiveBps;      // 바이트/초 (PerProcessBytesAvailable일 때만 의미 있음)
         public long TotalSentBytes, TotalReceivedBytes; // 모니터 시작 이후 누적
         public int Connections;                 // 현재 연결된(ESTABLISHED) TCP 연결 수
+    }
+
+    class ProgramUsage
+    {
+        public string Name = "";                // 표시 이름 (프로그램 화면의 묶음 이름과 같음)
+        public int Pid;                         // 대표 PID (묶음에서 물리 메모리가 가장 큰 프로세스)
+        public int Count;                       // 묶인 프로세스 수
+        public double CpuPercent;               // 논리 프로세서 전체를 100%로 본 사용률
+        public long PrivateBytes;               // 물리 메모리 (개인 작업 집합)
+        public double? ReadBps, WriteBps;       // 디스크 읽기·쓰기 (바이트/초). 문서에 없는 자리라 확인할 수 없으면 null
     }
 
     class StorageInfo

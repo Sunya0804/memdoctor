@@ -14,15 +14,20 @@ namespace MemDoctor
         readonly UiHead diskHead = new UiHead("물리 디스크");
         readonly UiFlowTable disks = new UiFlowTable(1, 12, "번호:45:r", "모델:180", "종류:90", "상태:70", "크기:90:r", "드라이브:70", "읽기:95:r", "쓰기:95:r", "활성:65:r", "온도:65:r", "수명 소모:80:r") { AccessibleName = "물리 디스크" };
         readonly UiText note = UiText.Muted("", 13); readonly UiGrid graphs = new UiGrid(280, 32, 2); readonly Dictionary<int, HardwareTrend[]> trends = new Dictionary<int, HardwareTrend[]>();
+        readonly UiHead programsHead = new UiHead("디스크를 쓰는 프로그램");
+        readonly ProgramUsageTable programs = new ProgramUsageTable(0, 10, "프로그램:260", "프로세스 수:100:r", "읽기:115:r", "쓰기:115:r") { AccessibleName = "디스크를 쓰는 프로그램" };
+        public event Action<string> ProgramRequested;
         List<DriveVolumeInfo> volumes = new List<DriveVolumeInfo>();
         internal readonly StorageAnalysisView Analysis = new StorageAnalysisView();
         internal readonly StorageCleanupView Cleanup = new StorageCleanupView();
         public HardwareViewStorage()
         {
             disks.PeakCell = DiskPeak; disks.ReservePeakRows(); disks.FlexMin = 90;
+            programs.Activated += item => { var p = item.Tag as ProgramUsage; if (p != null && ProgramRequested != null) ProgramRequested(p.Name); };
             var safe = new UiStack(new UiHead("안전하게 비우기"), new CleanupList(Cleanup, false), Gap(Cleanup.NewCleanButton(), 16), Gap(Cleanup.NewStatus(), 12));
             Controls.Add(drives); Controls.Add(Gap(new UiColumns(Analysis.Map, safe, 0.61f, 800, 40), 28)); Controls.Add(Gap(Analysis, 32));
             Controls.Add(Gap(diskHead, 32)); Controls.Add(disks); Controls.Add(Gap(note, 10)); Controls.Add(Gap(graphs, 28));
+            Controls.Add(Gap(programsHead, 32)); Controls.Add(programs);
             Analysis.TargetChanged += ShowChosen; Cleanup.Changed += ShowTitle;
         }
         internal void CancelWork() { Analysis.CancelWork(); Cleanup.CancelWork(); }
@@ -50,6 +55,11 @@ namespace MemDoctor
             disks.UpdateRows(storage.Disks.Select(d => new HardwareRow(d.Number.ToString(), d.Number.ToString(), d.Model, (d.BusType + " " + d.MediaType).Trim(), d.Health, HardwareText.Size(d.SizeBytes), string.Join(", ", d.DriveLetters),
                 HardwareText.Rate(d.ReadBps), HardwareText.Rate(d.WriteBps), HardwareText.Number(d.ActivePercent, "%"), Celsius(d.TemperatureC), HardwareText.Number(d.WearPercent, "%")) { Tag = d, Color = d.Health == "경고" || d.Health == "비정상" ? (Color?)Palette.Bad : null }));
             disks.SetColumnVisible(9, storage.Disks.Any(d => d.TemperatureC.HasValue)); bool wear = storage.Disks.Any(d => d.WearPercent.HasValue); disks.SetColumnVisible(10, wear); diskHead.Note = wear ? "수명 소모는 0%가 새것입니다" : ""; if (note.Text != storage.Note) note.Text = storage.Note; note.Visible = storage.Note.Length > 0;
+            var programsList = s.Programs; programsHead.Note = programsList == null ? "측정 중" : "";
+            if (programsList == null) programs.UpdateRows(new HardwareRow[0]);
+            else programs.UpdateRows(programsList.Select(p => new { p = p, Total = (p.ReadBps ?? 0) + (p.WriteBps ?? 0), Has = p.ReadBps.HasValue || p.WriteBps.HasValue })
+                .Where(x => x.Has && x.Total >= 1024).OrderByDescending(x => x.Total).ThenBy(x => x.p.Name, StringComparer.OrdinalIgnoreCase).Take(10)
+                .Select(x => new HardwareRow(x.p.Name + ":" + x.p.Pid, x.p.Name, x.p.Count.ToString("N0"), HardwareText.Rate(x.p.ReadBps), HardwareText.Rate(x.p.WriteBps)) { Tag = x.p }));
             foreach (var d in storage.Disks)
             {
                 HardwareTrend[] pair; if (!trends.TryGetValue(d.Number, out pair)) continue;
