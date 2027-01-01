@@ -60,7 +60,7 @@ namespace MemDoctor
             RegisterPage(NavSections.Zombies,BuildZombieTab(),false,"좀비 프로세스").Header.AddAction("다시 검사",(s,e)=>ScanZombiesAsync());RegisterPage(NavSections.KernelPool,BuildPoolTab(),true,"커널 풀").Header.AddAction("다시 읽기",(s,e)=>RefreshAll());RegisterPage(NavSections.MemoryCleanup,BuildCleanupTab(),false,"메모리 정리");
             hardwareOverview=new HardwareOverview();hardwareCpu=new HardwareViewCpu();hardwareGpu=new HardwareViewGpu();hardwareNetwork=new HardwareViewNetwork();hardwareStorage=new HardwareViewStorage();
             RegisterHardware(UiSections.Hardware,hardwareOverview,"하드웨어를 확인하고 있습니다");RegisterHardware(NavSections.Cpu,hardwareCpu,"CPU");RegisterHardware(NavSections.Gpu,hardwareGpu,"그래픽");RegisterHardware(NavSections.Network,hardwareNetwork,"네트워크");RegisterHardware(NavSections.Storage,hardwareStorage,"저장 공간");
-            hardwareOverview.Navigate+=Navigate;hardwareOverview.AttachPause(Page(UiSections.Hardware),chkAuto);
+            hardwareOverview.Navigate+=Navigate;hardwareOverview.ProgramRequested+=ShowProgram;hardwareCpu.ProgramRequested+=ShowProgram;hardwareStorage.ProgramRequested+=ShowProgram;hardwareOverview.AttachPause(Page(UiSections.Hardware),chkAuto);
             RegisterPage(NavSections.StorageCleanup,hardwareStorage.Cleanup,false,"저장 공간 정리");
             startupView=new StartupView();settingsView=new SettingsView(settings);
             settingsView.SettingChanged+=SettingsChanged;

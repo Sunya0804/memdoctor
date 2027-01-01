@@ -21,6 +21,7 @@ namespace MemDoctor
         readonly GpuSampler gpu = new GpuSampler();
         readonly NetworkSampler net;
         readonly StorageSampler storage = new StorageSampler();
+        readonly ProcessSampler processes = new ProcessSampler();
         readonly SystemSummarySampler system = new SystemSummarySampler();
         DateTime? last;
         bool disposed;
@@ -47,6 +48,7 @@ namespace MemDoctor
                 Section(s, "GPU", () => s.Gpus = gpu.Sample());
                 Section(s, "네트워크", () => s.Network = net.Sample(s.IntervalSeconds));
                 Section(s, "저장소", () => s.Storage = storage.Sample());
+                Section(s, "프로세스", () => s.Programs = processes.Sample());
                 s.CollectMilliseconds = sw.Elapsed.TotalMilliseconds;
                 return s;
             }
@@ -179,37 +181,51 @@ namespace MemDoctor
     // PID → 프로세스 이름. 같은 PID가 다른 프로세스에 재사용될 수 있으므로 표시용으로만 쓴다.
     static class ProcessNames
     {
-        static readonly ConcurrentDictionary<int, KeyValuePair<string, DateTime>> cache = new ConcurrentDictionary<int, KeyValuePair<string, DateTime>>();
+        class Entry { public string Name = "", Path; public DateTime Time; }
+        static readonly ConcurrentDictionary<int, Entry> cache = new ConcurrentDictionary<int, Entry>();
 
         public static string Get(int pid)
         {
             if (pid == 0) return "Idle";
             if (pid == 4) return "System";
-            KeyValuePair<string, DateTime> e;
-            if (cache.TryGetValue(pid, out e) && (DateTime.Now - e.Value).TotalSeconds < 30) return e.Key;
-            string name = Lookup(pid);
-            cache[pid] = new KeyValuePair<string, DateTime>(name, DateTime.Now);
-            if (cache.Count > 4000)
-                foreach (var kv in cache)
-                    if ((DateTime.Now - kv.Value.Value).TotalSeconds > 60)
-                    {
-                        KeyValuePair<string, DateTime> removed;
-                        cache.TryRemove(kv.Key, out removed);
-                    }
-            return name;
+            return Cached(pid).Name;
         }
 
-        static string Lookup(int pid)
+        public static string PathOf(int pid)
         {
+            if (pid <= 4) return null;
+            return Cached(pid).Path;
+        }
+
+        static Entry Cached(int pid)
+        {
+            Entry e;
+            if (cache.TryGetValue(pid, out e) && (DateTime.Now - e.Time).TotalSeconds < 30) return e;
+            e = Lookup(pid);
+            cache[pid] = e;
+            if (cache.Count > 4000)
+                foreach (var kv in cache)
+                    if ((DateTime.Now - kv.Value.Time).TotalSeconds > 60)
+                    {
+                        Entry removed;
+                        cache.TryRemove(kv.Key, out removed);
+                    }
+            return e;
+        }
+
+        static Entry Lookup(int pid)
+        {
+            var e = new Entry { Name = "PID " + pid, Time = DateTime.Now };
             IntPtr h = Native.OpenProcess(0x1000, false, pid);
-            if (h == IntPtr.Zero) return "PID " + pid;
+            if (h == IntPtr.Zero) return e;
             try
             {
                 var sb = new StringBuilder(1024);
                 int size = sb.Capacity;
-                return Native.QueryFullProcessImageName(h, 0, sb, ref size) ? Path.GetFileName(sb.ToString()) : "PID " + pid;
+                if (Native.QueryFullProcessImageName(h, 0, sb, ref size)) { e.Path = sb.ToString(); e.Name = Path.GetFileName(e.Path); }
             }
             finally { Native.CloseHandle(h); }
+            return e;
         }
     }
 

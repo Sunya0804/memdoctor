@@ -15,11 +15,18 @@ namespace MemDoctor
         readonly UiFactGrid gpuFacts = Facts(), netFacts = Facts(), diskFacts = Facts();
         readonly OverviewRow cpu, gpu, network, disk;
         readonly HardwareSeries cpuSeries = new HardwareSeries(), gpuSeries = new HardwareSeries(), netSeries = new HardwareSeries(), diskSeries = new HardwareSeries();
+        readonly UiHead topHead = new UiHead("지금 많이 쓰는 프로그램");
+        readonly UiGrid topGrid = new UiGrid(180, 12, 5);
+        readonly ProgramTopCell topCpu = new ProgramTopCell("CPU"), topMemory = new ProgramTopCell("메모리"), topGpu = new ProgramTopCell("그래픽"), topDisk = new ProgramTopCell("디스크"), topNetwork = new ProgramTopCell("네트워크");
         UiButton pause; bool running = true; string health = "하드웨어를 확인하고 있습니다";
-        public event Action<string> Navigate;
+        public event Action<string> Navigate, ProgramRequested;
         static UiFactGrid Facts() { return new UiFactGrid(116, 14, 4, 8); }
         public HardwareOverview()
         {
+            var topCells = new[] { topCpu, topMemory, topGpu, topDisk, topNetwork };
+            topGrid.Controls.AddRange(topCells);
+            foreach (var cell in topCells) cell.Activated += name => { if (ProgramRequested != null) ProgramRequested(name); };
+            Controls.Add(Gap(topHead, 0, 8)); Controls.Add(Gap(topGrid, 0, 28));
             cpu = Row("CPU", cores, NavSections.Cpu, UiPeaks.Percent); gpu = Row("그래픽", gpuFacts, NavSections.Gpu, UiPeaks.Percent);
             network = Row("네트워크", netFacts, NavSections.Network, v => HardwareText.Rate(v)); disk = Row("디스크", diskFacts, NavSections.Storage, UiPeaks.Percent); Controls.Add(new OverviewAxis());
         }
@@ -58,8 +65,72 @@ namespace MemDoctor
         static string Sentence(string text) { return text.Length == 0 ? "" : text + "."; }
         protected override void Render(HardwareSnapshot s)
         {
-            health = Health(s); ShowTitle(); RenderCpu(s.Cpu); RenderGpu(s); RenderNetwork(s.Network); RenderDisk(s);
+            health = Health(s); ShowTitle(); RenderPrograms(s); RenderCpu(s.Cpu); RenderGpu(s); RenderNetwork(s.Network); RenderDisk(s);
             cpuSeries.Show(cpu.Chart, 60, 100); gpuSeries.Show(gpu.Chart, 60, 100); netSeries.Show(network.Chart, 60, 0, 102400); diskSeries.Show(disk.Chart, 60, 100);
+        }
+        const double TopPercent = 0.1, TopRate = 1024;
+        const string NoPrograms = "지금 많이 쓰는 프로그램이 없습니다";
+        sealed class TopAgg { public string Name = ""; public double Value, Receive, Send; public int Count, Links; public readonly HashSet<int> Pids = new HashSet<int>(); }
+        static ProgramTopEntry Entry(string name, string value, string target, int count, string detail)
+        {
+            return new ProgramTopEntry { Name = name, Value = value, Target = target, Tip = name + "\n프로세스 " + count + "개\n" + detail };
+        }
+        void RenderPrograms(HardwareSnapshot s)
+        {
+            string message = s.Programs == null ? "측정 중" : NoPrograms;
+            var cpu = new List<ProgramTopEntry>(); var memory = new List<ProgramTopEntry>(); var disk = new List<ProgramTopEntry>();
+            if (s.Programs != null)
+            {
+                cpu = s.Programs.Where(p => p.CpuPercent >= TopPercent).OrderByDescending(p => p.CpuPercent).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Take(5)
+                    .Select(p => Entry(p.Name, HardwareText.Number(p.CpuPercent, "%"), p.Name, p.Count, "CPU " + HardwareText.Number(p.CpuPercent, "%"))).ToList();
+                memory = s.Programs.Where(p => p.PrivateBytes > 0).OrderByDescending(p => p.PrivateBytes).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Take(5)
+                    .Select(p => Entry(p.Name, Fmt.Size(p.PrivateBytes), p.Name, p.Count, "메모리 " + Fmt.Size(p.PrivateBytes))).ToList();
+                disk = s.Programs.Select(p => new { p = p, Total = (p.ReadBps ?? 0) + (p.WriteBps ?? 0), Has = p.ReadBps.HasValue || p.WriteBps.HasValue })
+                    .Where(x => x.Has && x.Total >= TopRate).OrderByDescending(x => x.Total).ThenBy(x => x.p.Name, StringComparer.OrdinalIgnoreCase).Take(5)
+                    .Select(x => Entry(x.p.Name, HardwareText.Rate(x.Total), x.p.Name, x.p.Count, "디스크 " + HardwareText.Rate(x.Total) + "\n읽기 " + HardwareText.Rate(x.p.ReadBps) + ", 쓰기 " + HardwareText.Rate(x.p.WriteBps))).ToList();
+            }
+            topCpu.Set("", message, cpu); topMemory.Set("", message, memory); topDisk.Set("", message, disk);
+            RenderTopGpu(s, s.IntervalSeconds <= 0 ? "측정 중" : NoPrograms);
+            RenderTopNetwork(s, s.IntervalSeconds <= 0 ? "측정 중" : NoPrograms);
+        }
+        void RenderTopGpu(HardwareSnapshot s, string message)
+        {
+            var groups = new Dictionary<string, TopAgg>(StringComparer.OrdinalIgnoreCase);
+            if (s.IntervalSeconds > 0)
+                foreach (var g in s.Gpus)
+                    foreach (var p in g.TopProcesses)
+                    {
+                        if (p.UsagePercent < TopPercent) continue;
+                        string exe = string.IsNullOrEmpty(p.Name) ? ProcessNames.Get(p.Pid) : p.Name;
+                        string display = AppInfo.Describe(exe, ProcessNames.PathOf(p.Pid));
+                        TopAgg a; if (!groups.TryGetValue(display, out a)) groups[display] = a = new TopAgg { Name = display };
+                        if (a.Pids.Add(p.Pid)) a.Count++;
+                        if (p.UsagePercent > a.Value) a.Value = p.UsagePercent;
+                    }
+            var top = groups.Values.Where(a => a.Value >= TopPercent).OrderByDescending(a => a.Value).ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase).Take(5)
+                .Select(a => Entry(a.Name, HardwareText.Number(a.Value, "%"), a.Name, a.Count, "그래픽 " + HardwareText.Number(a.Value, "%"))).ToList();
+            topGpu.Set("", message, top);
+        }
+        void RenderTopNetwork(HardwareSnapshot s, string message)
+        {
+            var n = s.Network; bool bytes = n.PerProcessBytesAvailable;
+            var groups = new Dictionary<string, TopAgg>(StringComparer.OrdinalIgnoreCase);
+            if (s.IntervalSeconds > 0)
+                foreach (var p in n.TopProcesses)
+                {
+                    string exe = string.IsNullOrEmpty(p.Name) ? ProcessNames.Get(p.Pid) : p.Name;
+                    string display = AppInfo.Describe(exe, ProcessNames.PathOf(p.Pid));
+                    TopAgg a; if (!groups.TryGetValue(display, out a)) groups[display] = a = new TopAgg { Name = display };
+                    if (a.Pids.Add(p.Pid)) a.Count++;
+                    a.Value += bytes ? p.ReceiveBps + p.SendBps : p.Connections;
+                    a.Receive += p.ReceiveBps; a.Send += p.SendBps; a.Links += p.Connections;
+                }
+            List<ProgramTopEntry> top;
+            if (bytes) top = groups.Values.Where(a => a.Value >= TopRate).OrderByDescending(a => a.Value).ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase).Take(5)
+                .Select(a => Entry(a.Name, HardwareText.Rate(a.Value), a.Name, a.Count, "네트워크 " + HardwareText.Rate(a.Value) + "\n받기 " + HardwareText.Rate(a.Receive) + ", 보내기 " + HardwareText.Rate(a.Send))).ToList();
+            else top = groups.Values.Where(a => a.Links > 0).OrderByDescending(a => a.Links).ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase).Take(5)
+                .Select(a => Entry(a.Name, "연결 " + a.Links + "개", a.Name, a.Count, "연결 " + a.Links + "개")).ToList();
+            topNetwork.Set(bytes ? "" : "연결 수", message, top);
         }
         void RenderCpu(CpuInfo c)
         {
@@ -93,6 +164,108 @@ namespace MemDoctor
             diskFacts.Set(new Fact(letter + " 읽기", HardwareText.Rate(d.ReadBps)), new Fact(letter + " 쓰기", HardwareText.Rate(d.WriteBps)), sensor ? new Fact("온도", Celsius(d.TemperatureC)) : new Fact("상태", HardwareText.Text(d.Health)),
                 sensor ? new Fact("남은 수명", d.WearPercent.HasValue ? HardwareText.Number(Math.Max(0, 100 - d.WearPercent.Value), "%") : "-") : new Fact("연결 방식", HardwareText.Text(d.BusType)));
         }
+    }
+
+    class ProgramTopEntry
+    {
+        public string Name = "", Value = "", Target = "", Tip = "";
+    }
+
+    // 한눈에 화면 맨 위 다섯 칸 중 하나. 다섯 줄 높이를 늘 같게 잡아 새로고침 때 자리가 바뀌지 않는다.
+    class ProgramTopCell : UiPaint, IFlow
+    {
+        const int Pad = 12, TitleHeight = 24, RowHeight = 22, RowGap = 4, Lines = 5;
+        readonly string title; readonly ToolTip tip = new ToolTip { AutoPopDelay = 30000 };
+        List<ProgramTopEntry> items = new List<ProgramTopEntry>(); string note = "", empty = "측정 중", shownTip;
+        int hover = -1, selected = -1;
+        public event Action<string> Activated;
+        public ProgramTopCell(string title)
+        {
+            this.title = title; TabStop = true; SetStyle(ControlStyles.Selectable, true); AccessibleRole = AccessibleRole.List;
+        }
+        public int HeightFor(int width) { return S(Pad * 2 + TitleHeight + RowGap + RowHeight * Lines); }
+        public void Set(string note, string empty, List<ProgramTopEntry> entries)
+        {
+            this.note = note ?? ""; this.empty = empty ?? ""; items = entries ?? new List<ProgramTopEntry>();
+            if (selected >= items.Count) selected = items.Count - 1;
+            if (hover >= items.Count) hover = -1;
+            if (Focused && selected < 0 && items.Count > 0) selected = 0;
+            tip.SetToolTip(this, null); shownTip = null; Cursor = Cursors.Default;
+            AccessibleName = title + ": " + (items.Count == 0 ? this.empty : string.Join(", ", items.Select(i => i.Name + " " + i.Value)));
+            Invalidate();
+        }
+        int RowsTop { get { return S(Pad + TitleHeight + RowGap); } }
+        int Hit(Point p)
+        {
+            int y = p.Y - RowsTop; if (y < 0) return -1; int i = y / S(RowHeight);
+            return i >= 0 && i < items.Count && i < Lines ? i : -1;
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics; var c = Palette.Current; g.SmoothingMode = SmoothingMode.AntiAlias;
+            UiDrawing.Round(g, new RectangleF(0.5f, 0.5f, Width - 2f, Height - 2f), S(8), c.Inset, c.Border, UiScale.Factor);
+            int x = S(Pad), y = S(Pad), w = Math.Max(1, Width - S(Pad * 2));
+            var head = UiFonts.Get(14, true); var small = UiFonts.Get(13); var noteFont = UiFonts.Get(12);
+            UiType.One(g, title, head, new Rectangle(x, y, w, S(TitleHeight)), c.Text);
+            if (note.Length > 0)
+            {
+                int tx = x + Math.Min(w, UiType.Width(title, head)) + S(6), nw = UiType.Width(note, noteFont) + S(2);
+                if (tx + nw <= x + w) UiType.One(g, note, noteFont, new Rectangle(tx, y + S(3), nw, S(TitleHeight)), c.Muted);
+            }
+            y += S(TitleHeight + RowGap);
+            if (items.Count == 0) { UiType.Draw(g, empty, small, new Rectangle(x, y, w, S(RowHeight * Lines)), c.Muted); return; }
+            for (int i = 0; i < items.Count && i < Lines; i++)
+            {
+                var row = new Rectangle(x, y + i * S(RowHeight), w, S(RowHeight)); bool on = Focused && i == selected;
+                if (on || i == hover) { g.SmoothingMode = SmoothingMode.AntiAlias; UiDrawing.Round(g, new RectangleF(row.X - S(4), row.Y, row.Width + S(8), row.Height), S(4), on ? c.Selection : c.Hover); }
+                var item = items[i]; int vw = Math.Max(S(20), Math.Min(row.Width - S(48), UiType.Width(item.Value, small) + S(2)));
+                if (row.Width - vw - S(8) > 0) UiType.One(g, item.Name, small, new Rectangle(row.X, row.Y, row.Width - vw - S(8), row.Height), c.Text);
+                UiType.One(g, item.Value, small, new Rectangle(row.X + row.Width - vw, row.Y, vw, row.Height), c.Text, TextFormatFlags.Right);
+            }
+            if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(ClientRectangle, -S(3), -S(3)));
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e); int hit = Hit(e.Location);
+            if (hit != hover) { hover = hit; Cursor = hit >= 0 ? Cursors.Hand : Cursors.Default; Invalidate(); }
+            string text = hit >= 0 ? items[hit].Tip : null;
+            if (text != shownTip) { shownTip = text; tip.SetToolTip(this, text); }
+        }
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e); if (hover != -1) { hover = -1; Cursor = Cursors.Default; Invalidate(); }
+            if (shownTip != null) { shownTip = null; tip.SetToolTip(this, null); }
+        }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e); if (e.Button != MouseButtons.Left) return;
+            Focus(); int hit = Hit(e.Location); if (hit >= 0 && hit != selected) { selected = hit; Invalidate(); }
+        }
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            base.OnMouseDoubleClick(e); if (e.Button != MouseButtons.Left) return;
+            int hit = Hit(e.Location); Activate(hit >= 0 ? hit : selected);
+        }
+        void Activate(int index)
+        {
+            if (index < 0 || index >= items.Count) return;
+            var a = Activated; if (a != null) a(items[index].Target);
+        }
+        protected override bool IsInputKey(Keys keyData) { var k = keyData & Keys.KeyCode; return k == Keys.Up || k == Keys.Down || k == Keys.Enter || base.IsInputKey(keyData); }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e); if (items.Count == 0) return;
+            if (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down)
+            {
+                int start = selected < 0 ? 0 : selected;
+                selected = Math.Max(0, Math.Min(items.Count - 1, start + (e.KeyCode == Keys.Up ? -1 : 1)));
+                Invalidate(); e.Handled = true;
+            }
+            else if (e.KeyCode == Keys.Enter) { Activate(selected < 0 ? 0 : selected); e.Handled = e.SuppressKeyPress = true; }
+        }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); if (selected < 0 && items.Count > 0) selected = 0; Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+        protected override void Dispose(bool disposing) { if (disposing) tip.Dispose(); base.Dispose(disposing); }
     }
 
     // 왼쪽 이름과 숫자(단추) · 가운데 그래프와 설명 · 오른쪽 세부 값

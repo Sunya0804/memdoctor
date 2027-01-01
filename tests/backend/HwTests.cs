@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -26,6 +27,12 @@ namespace MemDoctor.Tests
             yield return T("HW: PDH 카운터 읽기 (실제)", PdhReader);
             yield return T("HW: 실제 측정 2회", () => RealSample(outDir));
             yield return T("HW: Sample 동시 호출", ConcurrentSample);
+            yield return T("HW: 프로세스 목록 파서", ProcessParse);
+            yield return T("HW: 프로세스 비율 계산", ProcessRates);
+            yield return T("HW: 프로세스 표본 첫 표본과 짧은 간격", ProcessSamplerStates);
+            yield return T("HW: 같은 이름 프로그램 묶기", ProcessGrouping);
+            yield return T("HW: 프로그램 상위 10개 추리기", ProcessTop10);
+            yield return T("HW: 프로세스 실제 수집", () => ProcessReal(outDir));
             yield return T("HW: Dispose 후 Sample 거부", DisposedSample);
             yield return T("HW: --hwtest 쓰기 실패 → 3", () => HwSelfTestWriteFailure(outDir));
         }
@@ -279,6 +286,223 @@ namespace MemDoctor.Tests
         {
             string bad = Path.Combine(outDir, "no-such-" + Guid.NewGuid().ToString("N"), "x", "hw.txt");
             Equal(3, HwSelfTest.Run(bad, "0.2"), "쓰기 실패 코드");
+        }
+
+        // ───────── 프로세스별 자원 사용 ─────────
+
+        sealed class ProcBuf : IDisposable
+        {
+            public readonly IntPtr Ptr; public readonly int Len; readonly long addr;
+            public ProcBuf(int len) { Len = len; Ptr = Marshal.AllocHGlobal(len); Marshal.Copy(new byte[len], 0, Ptr, len); addr = Ptr.ToInt64(); }
+            public void WriteEntry(int off, int next, int pid, string name, long create, long cpu, long priv, long? read, long? write, int threads = 1, bool nameInDiskSlot = false)
+            {
+                IntPtr p = new IntPtr(addr + off);
+                Marshal.WriteInt32(p, 0, next); Marshal.WriteInt32(p, 4, threads);
+                Marshal.WriteInt64(p, 8, priv); Marshal.WriteInt64(p, 32, create);
+                Marshal.WriteInt64(p, 40, cpu); Marshal.WriteInt64(p, 48, 0);
+                int diskOff = ProcessSampler.HeaderSize + threads * ProcessSampler.ThreadEntrySize;
+                int nameOff = nameInDiskSlot ? diskOff : diskOff + 16;
+                int nameBytes = (name.Length + 1) * 2;
+                if (name.Length > 0) Marshal.Copy(name.ToCharArray(), 0, new IntPtr(addr + off + nameOff), name.Length);
+                Marshal.WriteInt16(p, 56, (short)nameBytes); Marshal.WriteIntPtr(p, 64, new IntPtr(addr + off + nameOff));
+                Marshal.WriteInt64(p, 80, pid); Marshal.WriteInt64(p, 88, 0);
+                if (!nameInDiskSlot)
+                {
+                    if (read.HasValue) Marshal.WriteInt64(new IntPtr(addr + off + diskOff), read.Value);
+                    if (write.HasValue) Marshal.WriteInt64(new IntPtr(addr + off + diskOff + 8), write.Value);
+                }
+            }
+            public void Dispose() { Marshal.FreeHGlobal(Ptr); }
+        }
+
+        static void ProcessParse()
+        {
+            using (var b = new ProcBuf(1024))
+            {
+                b.WriteEntry(0, 512, 123, "alpha.exe", 111, 10000000, 500000, 1111, 2222);
+                b.WriteEntry(512, 0, 456, "beta.exe", 222, 20000000, 700000, 3333, 4444, 2);
+                var list = new List<RawProcess>(); bool truncated = true;
+                ProcessSampler.Parse(b.Ptr, b.Len, list, out truncated);
+                Check(!truncated, "정상 목록이 잘렸다고 표시함");
+                Equal(2, list.Count, "항목 수");
+                Equal(123, list[0].Pid, "첫 PID"); Equal("alpha.exe", list[0].Name, "첫 이름"); Equal(111L, list[0].CreateTime, "첫 생성 시각");
+                Equal(10000000L, list[0].CpuTime, "첫 CPU 시간"); Equal(500000L, list[0].PrivateBytes, "첫 메모리");
+                Check(list[0].ReadBytes == 1111 && list[0].WriteBytes == 2222, "첫 디스크 값: " + list[0].ReadBytes + "/" + list[0].WriteBytes);
+                Equal(456, list[1].Pid, "둘째 PID"); Equal("beta.exe", list[1].Name, "둘째 이름"); Equal(20000000L, list[1].CpuTime, "둘째 CPU 시간");
+                Check(list[1].ReadBytes == 3333 && list[1].WriteBytes == 4444, "둘째 디스크 값: " + list[1].ReadBytes + "/" + list[1].WriteBytes);
+            }
+            using (var b = new ProcBuf(512))
+            {
+                b.WriteEntry(0, 0, 7, "range.exe", 1, 2, 3, null, null, 1, true);
+                var list = new List<RawProcess>(); bool truncated = true;
+                ProcessSampler.Parse(b.Ptr, b.Len, list, out truncated);
+                Check(!truncated, "범위 밖 확장 값은 잘림이 아님");
+                Equal(1, list.Count, "범위 밖 항목 수"); Equal("range.exe", list[0].Name, "범위 밖 이름");
+                Check(!list[0].ReadBytes.HasValue && !list[0].WriteBytes.HasValue, "범위 밖 확장 값은 null");
+            }
+            using (var b = new ProcBuf(100))
+            {
+                var list = new List<RawProcess>(); bool truncated = false;
+                ProcessSampler.Parse(b.Ptr, b.Len, list, out truncated);
+                Check(truncated && list.Count == 0, "짧은 버퍼는 잘림");
+            }
+            using (var b = new ProcBuf(1024))
+            {
+                b.WriteEntry(0, 512, 123, "alpha.exe", 111, 1, 2, 3, 4);
+                var list = new List<RawProcess>(); bool truncated = false;
+                ProcessSampler.Parse(b.Ptr, 612, list, out truncated);
+                Check(truncated && list.Count == 1, "둘째 항목이 잘리면 첫 항목만 남음");
+            }
+            using (var b = new ProcBuf(512))
+            {
+                b.WriteEntry(0, 100, 123, "alpha.exe", 111, 1, 2, 3, 4);
+                var list = new List<RawProcess>(); bool truncated = false;
+                ProcessSampler.Parse(b.Ptr, b.Len, list, out truncated);
+                Check(truncated && list.Count == 1, "작은 next 값은 잘림");
+            }
+        }
+
+        static RawProcess Proc(int pid, string name, long create, long cpu, long priv, long? read, long? write)
+        {
+            return new RawProcess { Pid = pid, Name = name, CreateTime = create, CpuTime = cpu, PrivateBytes = priv, ReadBytes = read, WriteBytes = write };
+        }
+
+        static Dictionary<string, RawProcess> Index(List<RawProcess> list)
+        {
+            var map = new Dictionary<string, RawProcess>();
+            foreach (var p in list) if (p.Pid != 0) map[p.Pid + ":" + p.CreateTime] = p;
+            return map;
+        }
+
+        static void ProcessRates()
+        {
+            int logical = Environment.ProcessorCount;
+            long cpuDelta = 2500000L * logical; // 1초에 25%
+            var prev = new List<RawProcess>
+            {
+                Proc(10, "app.exe", 100, 1000000, 1000, 1000, 2000),
+                Proc(20, "reuse.exe", 200, 50000000, 4000, 5000, 6000),
+                Proc(30, "down.exe", 300, 50000000, 500, 5000, 6000)
+            };
+            var cur = new List<RawProcess>
+            {
+                Proc(10, "app.exe", 100, 1000000 + cpuDelta, 1000, 3000, 6000),
+                Proc(20, "reuse.exe", 900, 90000000, 4000, 9000, 9000),
+                Proc(30, "down.exe", 300, 1000000, 500, 1000, 2000)
+            };
+            var result = ProcessSampler.Calculate(Index(prev), cur, 1.0, logical);
+            var app = result.Single(x => x.Name == "app.exe");
+            Check(Math.Abs(app.CpuPercent - 25.0) < 0.001, "CPU 25%여야 함: " + app.CpuPercent);
+            Equal(2000.0, app.ReadBps.Value, "읽기 속도"); Equal(4000.0, app.WriteBps.Value, "쓰기 속도");
+            var reuse = result.Single(x => x.Name == "reuse.exe");
+            Equal(0.0, reuse.CpuPercent, "PID 재사용 CPU"); Equal(0.0, reuse.ReadBps.Value, "PID 재사용 읽기"); Equal(0.0, reuse.WriteBps.Value, "PID 재사용 쓰기");
+            var down = result.Single(x => x.Name == "down.exe");
+            Equal(0.0, down.CpuPercent, "줄어든 CPU"); Equal(0.0, down.ReadBps.Value, "줄어든 읽기"); Equal(0.0, down.WriteBps.Value, "줄어든 쓰기");
+            var none = ProcessSampler.Calculate(Index(new List<RawProcess> { Proc(40, "nodev.exe", 1, 0, 100, 100, 100) }),
+                new List<RawProcess> { Proc(40, "nodev.exe", 1, 0, 100, null, null) }, 1.0, logical).Single();
+            Check(!none.ReadBps.HasValue && !none.WriteBps.HasValue, "디스크 값을 모르면 null");
+            var zero = ProcessSampler.Calculate(Index(new List<RawProcess> { Proc(50, "idle.exe", 1, 0, 100, 100, 100) }),
+                new List<RawProcess> { Proc(0, "Idle", 0, 99999999, 9, 99, 99), Proc(50, "idle.exe", 1, 0, 100, 100, 100) }, 1.0, logical);
+            Check(zero.Count == 1 && zero[0].Name == "idle.exe", "PID 0 제외");
+        }
+
+        static void ProcessSamplerStates()
+        {
+            double t = 0; int reads = 0;
+            var current = new List<RawProcess> { Proc(4, "app.exe", 100, 1000000, 1000, 1000, 2000) };
+            var sampler = new ProcessSampler(() => { reads++; return current; }, () => t);
+            Check(sampler.Sample() == null, "첫 표본은 측정 중");
+            Equal(1, reads, "첫 표본만 읽음");
+            current = new List<RawProcess> { Proc(4, "app.exe", 100, 1000000 + 10000000, 1000, 1000, 2000) };
+            t = 0.1;
+            Check(sampler.Sample() == null, "짧은 간격은 앞 결과 유지");
+            Equal(1, reads, "짧은 간격은 다시 읽지 않음");
+            t = 1.0;
+            var first = sampler.Sample();
+            Check(first != null && first.Count == 1, "두 번째 표본 계산");
+            Check(Math.Abs(first[0].CpuPercent - 100.0 / Environment.ProcessorCount) < 0.001, "CPU 비율: " + first[0].CpuPercent);
+            Equal(2, reads, "두 번째 표본 읽음");
+            t = 1.1;
+            var again = sampler.Sample();
+            Check(ReferenceEquals(first, again), "0.2초 미만이면 앞 결과 그대로");
+            Equal(2, reads, "짧은 간격은 다시 읽지 않음");
+        }
+
+        static void ProcessGrouping()
+        {
+            long cpuOne = 2000000L; // 논리 프로세서 4개, 1초에 5%
+            var prev = new List<RawProcess>
+            {
+                Proc(10, "app.exe", 100, 0, 100, 100, 200),
+                Proc(11, "APP.EXE", 200, 0, 300, 400, 800),
+                Proc(12, "other.exe", 300, 0, 50, 0, 0)
+            };
+            var cur = new List<RawProcess>
+            {
+                Proc(10, "app.exe", 100, cpuOne, 100, 300, 1000),
+                Proc(11, "APP.EXE", 200, cpuOne, 300, 1400, 2800),
+                Proc(12, "other.exe", 300, 0, 50, 0, 0)
+            };
+            var result = ProcessSampler.Calculate(Index(prev), cur, 1.0, 4);
+            var app = result.Single(x => string.Equals(x.Name, "app.exe", StringComparison.OrdinalIgnoreCase));
+            Equal(2, app.Count, "같은 이름 묶인 수"); Equal(400L, app.PrivateBytes, "메모리 합계");
+            Equal(11, app.Pid, "대표 PID는 메모리가 큰 쪽");
+            Check(Math.Abs(app.CpuPercent - 10.0) < 0.001, "CPU 합계: " + app.CpuPercent);
+            Equal(1200.0, app.ReadBps.Value, "읽기 합계"); Equal(2800.0, app.WriteBps.Value, "쓰기 합계");
+            Check(result.Any(x => x.Name == "other.exe"), "다른 이름은 따로");
+        }
+
+        static void AddSample(List<RawProcess> prev, List<RawProcess> cur, int pid, string name, long cpuDelta, long priv, long readDelta)
+        {
+            prev.Add(Proc(pid, name, 1, 0, priv, 0, 0));
+            cur.Add(Proc(pid, name, 1, cpuDelta, priv, readDelta, 0));
+        }
+
+        static void ProcessTop10()
+        {
+            var prev = new List<RawProcess>(); var cur = new List<RawProcess>(); int pid = 1000;
+            for (int i = 0; i < 11; i++)
+            {
+                AddSample(prev, cur, pid++, "cpu" + i.ToString("00") + ".exe", (55 - i * 5) * 100000L, 1, 0);
+                AddSample(prev, cur, pid++, "mem" + i.ToString("00") + ".exe", 0, 1000000 + (i + 1) * 100000L, 0);
+                AddSample(prev, cur, pid++, "disk" + i.ToString("00") + ".exe", 0, 1, (i + 1) * 1000000L);
+            }
+            var result = ProcessSampler.Calculate(Index(prev), cur, 1.0, 1);
+            Equal(30, result.Count, "상위 10개 합집합 수");
+            Check(result.Any(x => x.Name == "cpu00.exe") && !result.Any(x => x.Name == "cpu10.exe"), "CPU 상위 10개");
+            Check(result.Any(x => x.Name == "mem10.exe") && !result.Any(x => x.Name == "mem00.exe"), "메모리 상위 10개");
+            Check(result.Any(x => x.Name == "disk10.exe") && !result.Any(x => x.Name == "disk00.exe"), "디스크 상위 10개");
+            Check(result.Any(x => x.Name == "disk10.exe" && x.CpuPercent == 0), "디스크만 쓰는 프로그램도 남음");
+        }
+
+        static void ProcessReal(string outDir)
+        {
+            var sampler = new ProcessSampler();
+            Check(sampler.Sample() == null, "첫 표본은 측정 중");
+            System.Threading.Thread.Sleep(300);
+            var baseline = sampler.Sample();
+            Check(baseline != null && baseline.Count > 0, "두 번째 표본");
+            int pid = Process.GetCurrentProcess().Id;
+            string expected = AppInfo.Describe(ProcessNames.Get(pid), ProcessNames.PathOf(pid));
+            string path = Path.Combine(outDir, "proc-write-" + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, FileOptions.WriteThrough))
+                {
+                    var chunk = new byte[262144];
+                    for (int written = 0; written < 16 * 1024 * 1024; written += chunk.Length) fs.Write(chunk, 0, chunk.Length);
+                    fs.Flush(true);
+                }
+                System.Threading.Thread.Sleep(300);
+                var after = sampler.Sample();
+                Check(after != null, "쓰기 뒤 표본");
+                var mine = after.FirstOrDefault(x => string.Equals(x.Name, expected, StringComparison.OrdinalIgnoreCase));
+                Check(mine != null, "자기 프로그램 묶음이 없음: " + expected);
+                Check(mine.WriteBps.HasValue, "디스크 쓰기 값을 읽지 못함");
+                Check(mine.WriteBps.Value > 1024 * 1024, "임시 파일 쓰기 속도가 너무 작음: " + mine.WriteBps.Value);
+                Console.WriteLine("      self " + expected + " processes " + mine.Count + ", write " + mine.WriteBps.Value.ToString("0") + " B/s, cpu " + mine.CpuPercent.ToString("0.0") + "%");
+            }
+            finally { try { if (File.Exists(path)) File.Delete(path); } catch { } }
         }
     }
 }
