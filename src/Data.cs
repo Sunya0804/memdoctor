@@ -761,48 +761,18 @@ namespace MemDoctor
         {
             var res = new TempResult();
             var cutoff = DateTime.Now.AddHours(-24);
+            string userTemp = StorageCleaner.Normalize(Path.GetTempPath());
             foreach (var root in TempDirs())
             {
-                if (dryRun) { Measure(root, cutoff, CancellationToken.None, res); continue; }
-                var dirs = new List<string>();
-                var stack = new Stack<string>();
-                stack.Push(root);
-                while (stack.Count > 0)
+                int error; bool isLink;
+                var session = SafeDelete.OpenRoot(root, out error, out isLink);
+                if (session == null) continue;
+                using (session)
                 {
-                    var d = stack.Pop();
-                    try
-                    {
-                        foreach (var f in Directory.EnumerateFiles(d))
-                        {
-                            try
-                            {
-                                var fi = new FileInfo(f);
-                                if (fi.LastWriteTime > cutoff) continue;
-                                long len = fi.Length;
-                                if ((fi.Attributes & FileAttributes.ReadOnly) != 0) fi.Attributes &= ~FileAttributes.ReadOnly;
-                                fi.Delete();
-                                res.Bytes += len;
-                                res.Files++;
-                            }
-                            catch (Exception ex) { res.Failed++; if (FileLocks.IsLocked(ex)) FileLocks.AddLockPath(res.LockPaths, f); }
-                        }
-                        foreach (var sub in Directory.EnumerateDirectories(d))
-                        {
-                            if ((new DirectoryInfo(sub).Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                            stack.Push(sub);
-                            dirs.Add(sub);
-                        }
-                    }
-                    catch { }
-                }
-                foreach (var d in dirs.OrderByDescending(x => x.Length))
-                {
-                    try
-                    {
-                        var di = new DirectoryInfo(d);
-                        if (di.CreationTime < cutoff && !di.EnumerateFileSystemInfos().Any()) di.Delete();
-                    }
-                    catch { }
+                    // 사용자 Temp가 별칭이나 정션으로 보호된 위치를 가리키면 정리하지 않는다. 원래 시스템 Temp는 그대로 정리한다.
+                    if (string.Equals(StorageCleaner.Normalize(root), userTemp, StringComparison.OrdinalIgnoreCase) && StorageCleaner.ProtectedRealReason(session.Path) != null) continue;
+                    if (dryRun) { Measure(session.Path, cutoff, CancellationToken.None, res); continue; }
+                    SafeDelete.CleanOld(session, cutoff, CancellationToken.None, false, res);
                 }
             }
             if (res.LockPaths.Count > 0) res.LockedBy = FileLocks.Users(res.LockPaths);

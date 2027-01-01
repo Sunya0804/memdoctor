@@ -24,6 +24,8 @@ namespace MemDoctor.Tests
             yield return T("저장소: 정리 크기 계산 (병렬, 반복, 취소)", () => CleanEstimate(outDir));
             yield return T("저장소: 쓰고 있는 프로그램 찾기", () => FileLockUsers(outDir));
             yield return T("저장소: 정리와 삭제에서 쓰고 있는 프로그램", () => FileLockCleanup(outDir));
+            yield return T("저장소: 정리 중 경로 바꿔치기와 정션 거부", () => SafeDeleteSafety(outDir));
+            yield return T("저장소: 보호 위치 별칭과 정션 상위 Temp", () => ProtectionAliases(outDir));
             yield return T("저장소: 선택 삭제 (영구)", () => DeletePermanent(outDir));
             yield return T("저장소: 정리 대상 추정 (읽기만)", EstimateReal);
         }
@@ -388,6 +390,106 @@ namespace MemDoctor.Tests
                 var cancelled = StorageCleaner.DeleteItems(new[] { new DeleteRequest { Path = lf, ExpectedSize = 10 } }, false, cts.Token);
                 Check(!cancelled[0].Ok && cancelled[0].Error == "취소됨" && cancelled[0].LockedBy.Count == 0, "취소는 찾지 않음");
             }
+        }
+
+        static string ShortPath(string path)
+        {
+            var p = Process.Start(new ProcessStartInfo("cmd.exe", "/c for %I in (\"" + path + "\") do @echo %~sI") { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true });
+            string s = p.StandardOutput.ReadToEnd().Trim();
+            p.WaitForExit();
+            return string.IsNullOrEmpty(s) ? path : s;
+        }
+
+        static void SafeDeleteSafety(string outDir)
+        {
+            var old = DateTime.Now.AddDays(-3);
+            var cutoff = DateTime.Now.AddHours(-24);
+
+            // 목록을 읽은 뒤 폴더가 바깥을 가리키는 정션으로 바뀌면 바깥 파일을 지우지 않는다
+            string root = NewDir(outDir, "swap");
+            string sub = Path.Combine(root, "sub"), oldSub = Path.Combine(root, "sub-old");
+            Directory.CreateDirectory(sub);
+            string victim = Path.Combine(sub, "victim.tmp");
+            Write(victim, 123); File.SetLastWriteTime(victim, old);
+            string outside = NewDir(outDir, "swap-outside"), outsideFile = Path.Combine(outside, "victim.tmp");
+            Write(outsideFile, 456); File.SetLastWriteTime(outsideFile, old);
+            bool swapped = false;
+            SafeDelete.Listed = dir =>
+            {
+                if (swapped || !string.Equals(StorageCleaner.Normalize(dir), StorageCleaner.Normalize(sub), StringComparison.OrdinalIgnoreCase)) return;
+                Directory.Move(sub, oldSub);
+                Junction(sub, outside);
+                swapped = true;
+            };
+            try
+            {
+                var tr = new TempResult(); bool denied;
+                StorageCleaner.CleanFolder(root, cutoff, false, CancellationToken.None, tr, out denied);
+                Check(swapped, "바꿔치기 시점이 불림");
+                Check(File.Exists(outsideFile), "바깥 파일이 남음");
+                Check(File.Exists(Path.Combine(oldSub, "victim.tmp")), "원래 폴더의 파일도 남음");
+                Check(tr.Files == 0 && tr.Failed == 1, "경로가 바뀐 파일은 지우지 않고 실패로 셈 (" + tr.Files + "/" + tr.Failed + ")");
+            }
+            finally { SafeDelete.Listed = null; }
+
+            // 경로 중간이 정션인 파일은 거부
+            string realDir = NewDir(outDir, "mid-real"), holder = NewDir(outDir, "mid"), link = Path.Combine(holder, "link");
+            string target = Path.Combine(realDir, "old.tmp");
+            Write(target, 10); File.SetLastWriteTime(target, old);
+            Junction(link, realDir);
+            var res = StorageCleaner.DeleteItems(new[] { new DeleteRequest { Path = Path.Combine(link, "old.tmp"), ExpectedSize = 10 } }, false, CancellationToken.None);
+            Check(!res[0].Ok && File.Exists(target), "경로 중간이 정션인 파일은 거부: " + res[0].Error);
+
+            // DeleteTree는 링크만 지우고 너머는 남긴다
+            string tree = NewDir(outDir, "tree-links"), outsideDir = NewDir(outDir, "tree-outside");
+            string keep = Path.Combine(outsideDir, "keep.bin");
+            Write(keep, 50);
+            Write(Path.Combine(tree, "inner.bin"), 5);
+            Write(Path.Combine(tree, "sub", "deep.bin"), 7);
+            Junction(Path.Combine(tree, "link"), outsideDir);
+            res = StorageCleaner.DeleteItems(new[] { new DeleteRequest { Path = tree, IsDirectory = true, ExpectedSize = 62 } }, false, CancellationToken.None);
+            Check(res[0].Ok && !Directory.Exists(tree), "폴더 삭제: " + res[0].Error);
+            Check(File.Exists(keep) && Directory.Exists(outsideDir), "링크만 지우고 너머는 남김");
+        }
+
+        static void ProtectionAliases(string outDir)
+        {
+            string win = Environment.GetEnvironmentVariable("SystemRoot"), pf = Environment.GetEnvironmentVariable("ProgramFiles");
+            string drive = Path.GetPathRoot(win).Substring(0, 1);
+            Equal("경로가 올바르지 않음", StorageCleaner.ProtectedReason(@"\\?\" + win), @"\\?\ 경로");
+            Equal("경로가 올바르지 않음", StorageCleaner.ProtectedReason(@"\\?\" + win + @"\System32\cmd.exe"), @"\\?\ 하위 경로");
+            Equal("경로가 올바르지 않음", StorageCleaner.ProtectedReason(@"\\.\" + win), @"\\.\ 경로");
+            Equal("경로가 올바르지 않음", StorageCleaner.ProtectedReason(@"\\localhost\" + drive + @"$\Windows"), "관리 공유");
+            Equal("경로가 올바르지 않음", StorageCleaner.ProtectedReason(@"\\server\ADMIN$"), "ADMIN$ 공유");
+
+            string holder = NewDir(outDir, "alias"), jwin = Path.Combine(holder, "win");
+            Junction(jwin, win);
+            Check(StorageCleaner.ProtectedReason(Path.Combine(jwin, "System32", "notepad.exe")) != null, "정션 별칭 Windows 파일");
+            Check(StorageCleaner.ProtectedReason(Path.Combine(jwin, "System32")) != null, "정션 별칭 Windows 폴더");
+            Equal(StorageCleaner.LinkReason, StorageCleaner.ProtectedReason(jwin), "항목 자신이 링크면 LinkReason");
+
+            string shortPf = ShortPath(pf);
+            Check(StorageCleaner.ProtectedReason(shortPf) != null, "8.3 별칭 Program Files: " + shortPf);
+            Check(StorageCleaner.ProtectedReason(Path.Combine(shortPf, "Common Files")) != null, "8.3 별칭 Program Files 하위");
+
+            // 상위 폴더가 정션인 정상 Temp는 계속 정리된다
+            string realParent = NewDir(outDir, "real-parent"), realTemp = Path.Combine(realParent, "Temp");
+            Directory.CreateDirectory(realTemp);
+            string oldFile = Path.Combine(realTemp, "old.tmp"), freshFile = Path.Combine(realTemp, "fresh.tmp");
+            Write(oldFile, 77); File.SetLastWriteTime(oldFile, DateTime.Now.AddDays(-3));
+            Write(freshFile, 88);
+            string linkHolder = NewDir(outDir, "link-parent"), linkParent = Path.Combine(linkHolder, "linked");
+            Junction(linkParent, realParent);
+            bool denied;
+            var tr = new TempResult();
+            StorageCleaner.CleanFolder(Path.Combine(linkParent, "Temp"), DateTime.Now.AddHours(-24), false, CancellationToken.None, tr, out denied);
+            Check(!denied && tr.Files == 1 && tr.Bytes == 77 && tr.Failed == 0, "상위가 정션인 임시 폴더 정리: " + tr.Files + "/" + tr.Failed);
+            Check(!File.Exists(oldFile) && File.Exists(freshFile) && Directory.Exists(realTemp), "오래된 파일만 지우고 Temp는 남김");
+
+            // 사용자 Temp가 별칭으로 보호 하위 트리를 가리키면 읽기 계산도 하지 않는다
+            var protectedDry = new TempResult(); bool pdenied;
+            StorageCleaner.CleanFolder(Path.Combine(jwin, "Temp"), DateTime.Now.AddHours(-24), true, CancellationToken.None, protectedDry, out pdenied);
+            Check(protectedDry.Files == 0 && protectedDry.Bytes == 0, "보호 하위 트리를 가리키는 사용자 Temp는 건너뜀");
         }
 
         static void DeletePermanent(string outDir)

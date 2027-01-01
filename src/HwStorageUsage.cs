@@ -582,6 +582,8 @@ namespace MemDoctor
             var skippedApps = new List<string>();
             var lockPaths = new List<string>();
             bool adminMissing = false;
+            // windows-temp, windows-update, error-reports는 원래 시스템 위치인 대상이라 실제 경로가 보호 하위 트리 안이어도 그대로 정리한다.
+            bool systemLocation = def.Id == "windows-temp" || def.Id == "windows-update" || def.Id == "error-reports";
             DateTime cutoff = def.MinAge == TimeSpan.Zero ? DateTime.MaxValue : DateTime.Now - def.MinAge;
             foreach (var s in def.Spots())
             {
@@ -598,8 +600,8 @@ namespace MemDoctor
                 }
                 var tr = new TempResult();
                 bool denied;
-                if (s.IsFile) CleanFile(s.Path, cutoff, dryRun, tr, out denied);
-                else CleanFolder(s.Path, cutoff, dryRun, cancel, tr, out denied);
+                if (s.IsFile) CleanFile(s.Path, cutoff, dryRun, tr, out denied, systemLocation);
+                else CleanFolder(s.Path, cutoff, dryRun, cancel, tr, out denied, systemLocation);
                 if (denied)
                 {
                     if (s.NeedsAdmin && !admin) adminMissing = true;
@@ -656,15 +658,27 @@ namespace MemDoctor
             return hr;
         }
 
-        static void CleanFile(string path, DateTime cutoff, bool dryRun, TempResult tr, out bool denied)
+        static void CleanFile(string path, DateTime cutoff, bool dryRun, TempResult tr, out bool denied, bool allowProtectedRoot)
         {
             denied = false;
             try
             {
+                if (!dryRun)
+                {
+                    if (!allowProtectedRoot)
+                    {
+                        bool link; int openError;
+                        string real = SafeDelete.ResolveRealPath(Path.GetFullPath(path), out link, out openError);
+                        if (link || (real != null && ProtectedRealReason(SafeDelete.Normal(real)) != null)) return;
+                    }
+                    long size = SafeDelete.DeleteFileAt(path, cutoff, out bool skipped);
+                    if (skipped) return;
+                    tr.Bytes += size; tr.Files++;
+                    return;
+                }
                 var fi = new FileInfo(path);
                 if (fi.LastWriteTime > cutoff) return;
                 long len = fi.Length;
-                if (!dryRun) DeleteFile(fi);
                 tr.Bytes += len; tr.Files++;
             }
             catch (UnauthorizedAccessException ex) { if (dryRun) denied = true; else { tr.Failed++; if (FileLocks.IsLocked(ex)) FileLocks.AddLockPath(tr.LockPaths, path); } }
@@ -673,63 +687,22 @@ namespace MemDoctor
 
         // root 안에서 cutoff보다 오래된 파일을 지우고, 비워진 하위 폴더를 지운다. root 자체는 남긴다.
         // 정션·심볼릭 링크 폴더는 따라 들어가지 않는다 (링크 너머의 다른 위치 파일을 지우지 않기 위해).
-        internal static void CleanFolder(string root, DateTime cutoff, bool dryRun, CancellationToken cancel, TempResult tr, out bool rootDenied)
+        internal static void CleanFolder(string root, DateTime cutoff, bool dryRun, CancellationToken cancel, TempResult tr, out bool rootDenied, bool allowProtectedRoot = false)
         {
             rootDenied = false;
-            try
+            int openError; bool isLink;
+            var session = SafeDelete.OpenRoot(root, out openError, out isLink);
+            if (session == null) { if (openError == 5) rootDenied = true; return; }
+            using (session)
             {
-                if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return;
-                Directory.EnumerateFileSystemEntries(root).Any();
+                try { Directory.EnumerateFileSystemEntries(session.Path).Any(); }
+                catch (UnauthorizedAccessException) { rootDenied = true; return; }
+                catch { return; }
+                // 사용자 폴더 쪽 최상위가 별칭이나 정션으로 Windows, Program Files, ProgramData 안을 가리키면 정리하지 않는다.
+                if (!allowProtectedRoot && ProtectedRealReason(session.Path) != null) return;
+                if (dryRun) { Cleaner.Measure(session.Path, cutoff, cancel, tr); return; }
+                SafeDelete.CleanOld(session, cutoff, cancel, true, tr);
             }
-            catch (UnauthorizedAccessException) { rootDenied = true; return; }
-            catch { return; }
-            if (dryRun) { Cleaner.Measure(root, cutoff, cancel, tr); return; }
-
-            var dirs = new List<string>();
-            var stack = new Stack<string>();
-            stack.Push(root);
-            while (stack.Count > 0 && !cancel.IsCancellationRequested)
-            {
-                var d = stack.Pop();
-                try
-                {
-                    foreach (var f in Directory.EnumerateFiles(d))
-                    {
-                        try
-                        {
-                            var fi = new FileInfo(f);
-                            if (fi.LastWriteTime > cutoff) continue;
-                            long len = fi.Length;
-                            DeleteFile(fi);
-                            tr.Bytes += len;
-                            tr.Files++;
-                        }
-                        catch (Exception ex) { tr.Failed++; if (FileLocks.IsLocked(ex)) FileLocks.AddLockPath(tr.LockPaths, f); }
-                    }
-                    foreach (var sub in Directory.EnumerateDirectories(d))
-                    {
-                        if ((new DirectoryInfo(sub).Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                        stack.Push(sub);
-                        dirs.Add(sub);
-                    }
-                }
-                catch { }
-            }
-            foreach (var d in dirs.OrderByDescending(x => x.Length))
-            {
-                try
-                {
-                    var di = new DirectoryInfo(d);
-                    if (di.CreationTime <= cutoff && !di.EnumerateFileSystemInfos().Any()) di.Delete();
-                }
-                catch { }
-            }
-        }
-
-        static void DeleteFile(FileInfo fi)
-        {
-            if ((fi.Attributes & FileAttributes.ReadOnly) != 0) fi.Attributes &= ~FileAttributes.ReadOnly;
-            fi.Delete();
         }
 
         // ----- 사용자가 고른 항목 삭제 -----
@@ -793,13 +766,16 @@ namespace MemDoctor
                 }
                 else bytes = req.ExpectedSize ?? 0;
 
+                // 지우기 직전에 보호 위치를 다시 확인한다 (목록을 읽은 뒤 경로가 링크 등으로 바뀌었을 수 있다).
+                reason = ProtectedReason(path);
+                if (reason != null) { r.Error = "보호된 위치: " + reason; continue; }
                 var errors = new List<string>();
                 var failedFiles = new List<string>();
                 try
                 {
                     if (toRecycleBin) Recycle(path);
-                    else if (isDir) DeleteTree(new DirectoryInfo(path), errors, failedFiles);
-                    else DeleteFile(new FileInfo(path));
+                    else if (isDir) SafeDelete.DeleteTree(path, errors, failedFiles);
+                    else SafeDelete.DeleteFileAt(path, DateTime.MaxValue, out bool skipped);
                 }
                 catch (OperationCanceledException) { r.Error = "취소됨"; continue; }
                 catch (Exception ex) { errors.Add(ex.Message); if (!isDir && FileLocks.IsLocked(ex)) failedFiles.Add(path); }
@@ -824,39 +800,21 @@ namespace MemDoctor
 
         static void Recycle(string path)
         {
-            var op = new Win.SHFILEOPSTRUCT
+            IntPtr parent = SafeDelete.PinParent(path);
+            // 휴지통 호출은 경로만 받으므로, 부르는 동안 바로 위 폴더를 공유 삭제 없이 열어 두어 폴더가 바뀌지 않게 한다.
+            try
             {
-                wFunc = Win.FoDelete,
-                pFrom = path + "\0",
-                fFlags = Win.FofAllowUndo | Win.FofNoConfirmation | Win.FofSilent | Win.FofNoErrorUi | Win.FofWantNukeWarning,
-            };
-            int rc = Win.SHFileOperationW(ref op);
-            if (op.fAnyOperationsAborted) throw new OperationCanceledException();
-            if (rc != 0) throw new IOException("휴지통으로 옮기지 못함 (오류 0x" + rc.ToString("X") + ")");
-        }
-
-        static void DeleteTree(DirectoryInfo dir, List<string> errors, List<string> failedFiles)
-        {
-            if ((dir.Attributes & FileAttributes.ReparsePoint) == 0)
-            {
-                foreach (var e in dir.EnumerateFileSystemInfos())
+                var op = new Win.SHFILEOPSTRUCT
                 {
-                    try
-                    {
-                        var sub = e as DirectoryInfo;
-                        if (sub == null) DeleteFile((FileInfo)e);
-                        else if ((sub.Attributes & FileAttributes.ReparsePoint) != 0) sub.Delete(false); // 링크만 지우고 너머는 건드리지 않는다
-                        else DeleteTree(sub, errors, failedFiles);
-                    }
-                    catch (Exception ex)
-                    {
-                        if (errors.Count < 5) errors.Add(e.Name + ": " + ex.Message);
-                        if (!(e is DirectoryInfo) && FileLocks.IsLocked(ex)) FileLocks.AddLockPath(failedFiles, e.FullName);
-                    }
-                }
+                    wFunc = Win.FoDelete,
+                    pFrom = path + "\0",
+                    fFlags = Win.FofAllowUndo | Win.FofNoConfirmation | Win.FofSilent | Win.FofNoErrorUi | Win.FofWantNukeWarning,
+                };
+                int rc = Win.SHFileOperationW(ref op);
+                if (op.fAnyOperationsAborted) throw new OperationCanceledException();
+                if (rc != 0) throw new IOException("휴지통으로 옮기지 못함 (오류 0x" + rc.ToString("X") + ")");
             }
-            if ((dir.Attributes & FileAttributes.ReadOnly) != 0) dir.Attributes &= ~FileAttributes.ReadOnly;
-            dir.Delete(false);
+            finally { SafeDelete.Release(parent); }
         }
 
         // 휴지통으로 보내지 못한 폴더에 남아 있는 파일 경로를 모은다 (링크 폴더는 들어가지 않는다).
@@ -890,9 +848,9 @@ namespace MemDoctor
         // 폴더 "자체"만 보호하는 곳(프로필, 다운로드 등)은 그 안의 파일과 하위 폴더는 지울 수 있다.
         public static string ProtectedReason(string path)
         {
-            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) return "경로가 올바르지 않음";
+            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path) || IsDeviceOrAdminShare(path)) return "경로가 올바르지 않음";
             string full = Normalize(path);
-            if (full == null) return "경로가 올바르지 않음";
+            if (full == null || IsDeviceOrAdminShare(full)) return "경로가 올바르지 않음";
             string root = Path.GetPathRoot(full);
             if (string.IsNullOrEmpty(root) || string.Equals(full, Normalize(root), StringComparison.OrdinalIgnoreCase)) return "드라이브 최상위";
 
@@ -916,13 +874,29 @@ namespace MemDoctor
                 if (u.Length == 2 && ProfileFolders.Contains(u[1])) return "사용자 기본 폴더 (안의 파일은 지울 수 있음)";
                 if (u.Length == 3 && string.Equals(u[1], "AppData", StringComparison.OrdinalIgnoreCase)) return "앱 데이터 기본 폴더 (안의 항목은 지울 수 있음)";
             }
-            try
-            {
-                var attrs = File.GetAttributes(full);
-                if ((attrs & FileAttributes.Directory) != 0 && (attrs & FileAttributes.ReparsePoint) != 0) return LinkReason;
-            }
-            catch { }
+            // 실제 경로(별칭·정션을 푼 경로)로 한 번 더 확인한다. 항목 자신이 폴더 링크면 기존 LinkReason을 유지한다.
+            bool link; int openError;
+            string real = SafeDelete.ResolveRealPath(full, out link, out openError);
+            if (link) return LinkReason;
+            return real == null ? null : ProtectedRealReason(SafeDelete.Normal(real));
+        }
+
+        // 실제 경로가 보호된 하위 트리(Windows, Program Files, ProgramData) 안이면 그 이유
+        internal static string ProtectedRealReason(string realPath)
+        {
+            foreach (var p in Places.Value.Subtrees)
+                if (IsSameOrUnder(realPath, p.Key)) return p.Value;
             return null;
+        }
+
+        // \\?\, \\.\ 장치 경로와 \\서버\C$ 같은 관리 공유는 별칭으로 보호 위치를 피할 수 있으므로 막는다.
+        static bool IsDeviceOrAdminShare(string path)
+        {
+            string p = path.Trim();
+            if (p.StartsWith("\\\\?\\", StringComparison.Ordinal) || p.StartsWith("\\\\.\\", StringComparison.Ordinal) || p.StartsWith("//?/", StringComparison.Ordinal) || p.StartsWith("//./", StringComparison.Ordinal)) return true;
+            if (!p.StartsWith("\\\\", StringComparison.Ordinal)) return false;
+            string[] parts = p.Substring(2).Split(new[] { '\\' }, 3, StringSplitOptions.RemoveEmptyEntries);
+            return parts.Length >= 2 && parts[1].EndsWith("$", StringComparison.Ordinal);
         }
 
         static readonly HashSet<string> RootSystemDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
