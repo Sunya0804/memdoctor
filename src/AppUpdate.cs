@@ -23,6 +23,12 @@ namespace MemDoctor
 
         public static Version Current { get { return typeof(AppUpdater).Assembly.GetName().Version; } }
 
+        // DownloadVerified가 확인한 서명과 버전. ApplyAndRestart가 실행 직전에 파일이 그대로인지 다시 확인한다.
+        static byte[] verifiedSignature;
+        static Version verifiedVersion;
+        // 테스트에서 실제 프로그램을 띄우지 않도록 바꿔 끼운다.
+        internal static Action<ProcessStartInfo> StartProcess = psi => Process.Start(psi);
+
         // 최신 릴리스 버전이 current보다 높으면 그 버전, 아니면 null. 네트워크 오류는 예외로 올린다 (백그라운드에서 부를 것).
         public static Version CheckLatest(Version current)
         {
@@ -34,6 +40,8 @@ namespace MemDoctor
         // 최신 exe와 서명을 받아 확인한 뒤 실행 파일 옆 "<exe>.new"에 저장하고 그 경로를 돌려준다. 실패하면 null + 이유. 백그라운드에서 부를 것.
         public static string DownloadVerified(Version expected, out string error)
         {
+            verifiedSignature = null;
+            verifiedVersion = null;
             string target = ExePath() + ".new";
             try
             {
@@ -49,6 +57,8 @@ namespace MemDoctor
                     error = "받은 파일의 버전(" + got + ")이 예상(" + expected + ")과 다릅니다.";
                     return null;
                 }
+                verifiedSignature = sig;
+                verifiedVersion = expected;
                 error = null;
                 return target;
             }
@@ -60,22 +70,69 @@ namespace MemDoctor
             }
         }
 
-        // 실행 중인 exe를 "<exe>.old"로 비키고(실행 중이어도 이름 바꾸기는 된다) 새 파일을 그 자리에 둔 뒤 새 프로세스를 띄운다.
+        // 실행 중인 exe를 "<exe>.old"로 비키고(실행 중이어도 이름 바꾸기는 된다) 새 파일을 그 자리에 둔 뒤,
+        // 다시 확인하며 연 파일을 그대로 둔 채 새 프로세스를 띄운다.
         // true면 호출한 쪽은 곧바로 종료해야 한다. 새 프로세스는 이 프로세스가 끝날 때까지 기다렸다가 시작한다.
         public static bool ApplyAndRestart(string newPath, out string error)
         {
-            string exe = ExePath();
+            return ApplyVerified(ExePath(), newPath, verifiedSignature, verifiedVersion, PublicKeyXml, StartProcess, out error);
+        }
+
+        // exe 자리에 newPath를 바꿔 넣은 뒤 FileShare.Read로 열어 서명과 버전을 다시 확인하고, 연 채로 start를 부른다.
+        // 확인에 실패하거나 start가 실패하면 옛 exe로 되돌린다.
+        internal static bool ApplyVerified(string exe, string newPath, byte[] signature, Version expected, string publicKeyXml, Action<ProcessStartInfo> start, out string error)
+        {
+            error = null;
+            if (signature == null || expected == null) { error = "확인한 업데이트 서명이 없습니다."; return false; }
             if (!Swap(exe, newPath, out error)) return false;
+            FileStream held = OpenVerified(exe, signature, expected, publicKeyXml, out error);
+            if (held == null)
+            {
+                error = error + " 예전 파일로 되돌렸습니다.";
+                RestoreOld(exe);
+                return false;
+            }
             try
             {
-                Process.Start(new ProcessStartInfo(exe, WaitPidArgument + " " + Process.GetCurrentProcess().Id) { UseShellExecute = false });
+                // 확인한 파일을 연 채로 실행한다. 실행에 실패하면 핸들을 닫고 옛 파일로 되돌린다.
+                using (held) start(new ProcessStartInfo(exe, WaitPidArgument + " " + Process.GetCurrentProcess().Id) { UseShellExecute = false });
                 return true;
             }
             catch (Exception ex)
             {
                 error = "새 버전 실행 실패: " + ex.Message;
-                try { File.Delete(exe); File.Move(exe + ".old", exe); } catch { } // 옛 버전으로 되돌린다
+                RestoreOld(exe);
                 return false;
+            }
+        }
+
+        static void RestoreOld(string exe)
+        {
+            try { File.Delete(exe); File.Move(exe + ".old", exe); } catch { }
+        }
+
+        // 파일을 읽기 공유로 열어(쓰기, 이름 바꾸기, 삭제를 막는다) 서명과 버전을 확인한다. 맞으면 연 핸들을 돌려준다.
+        internal static FileStream OpenVerified(string path, byte[] signature, Version expected, string publicKeyXml, out string error)
+        {
+            error = null;
+            FileStream fs = null;
+            try
+            {
+                fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                var data = new byte[fs.Length];
+                int read = 0, n;
+                while (read < data.Length && (n = fs.Read(data, read, data.Length - read)) > 0) read += n;
+                if (read != data.Length) Array.Resize(ref data, read);
+                if (!Verify(data, signature, publicKeyXml)) { fs.Dispose(); error = "업데이트 파일의 서명이 맞지 않습니다."; return null; }
+                var got = ParseVersion(FileVersionInfo.GetVersionInfo(path).FileVersion);
+                if (got == null || got != expected) { fs.Dispose(); error = "업데이트 파일의 버전(" + got + ")이 예상(" + expected + ")과 다릅니다."; return null; }
+                return fs;
+            }
+            catch (Exception ex)
+            {
+                if (fs != null) fs.Dispose();
+                error = "업데이트 파일을 다시 확인하지 못했습니다: " + ex.Message;
+                return null;
             }
         }
 

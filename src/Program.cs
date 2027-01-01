@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 
@@ -12,6 +13,8 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("PC 메모리 사용량 진단 및 정리")]
 [assembly: AssemblyVersion("1.2.0.0")]
 [assembly: AssemblyFileVersion("1.2.0.0")]
+// exe 옆에 둔 가짜 DLL 대신 System32의 DLL만 읽는다.
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 namespace MemDoctor
 {
@@ -47,6 +50,7 @@ namespace MemDoctor
                 ScreenshotPalette = ThemePalettes.Get(ThemePalettes.Normalize(args[3])) != null ? ThemePalettes.Normalize(args[3]) : null;
             }
             if (screenshotDir != null) Directory.CreateDirectory(screenshotDir); // 없는 폴더면 첫 저장(과 error.txt)에서 죽는다
+            if (screenshotDir == null) AppAutostart.RepairOnStartup();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);

@@ -63,7 +63,7 @@ namespace MemDoctor
         }
         void ApplyAutostart(AppAutostart.Status state)
         {
-            Quietly(() => autostart.Checked = state.Registered && state.Enabled); bool elsewhere = state.Registered && !state.PointsToThisExe; if (reregister.Visible != elsewhere) { reregister.Visible = elsewhere; UiFlow.Reflow(autostartRow); }
+            Quietly(() => autostart.Checked = state.Registered && state.Enabled); bool elsewhere = state.Registered && !state.PointsToThisExe && !state.SafePath; if (reregister.Visible != elsewhere) { reregister.Visible = elsewhere; UiFlow.Reflow(autostartRow); }
             AutostartNote(state.Error != null ? "조회 실패: " + state.Error : elsewhere ? "다른 위치의 exe가 등록돼 있습니다: " + state.Command : state.Registered ? "로그온하고 30초 뒤에 실행됩니다." : "아직 등록하지 않았습니다.");
         }
         async void ChangeAutostart(bool enabled)
