@@ -44,6 +44,9 @@ namespace MemDoctor
             double seconds = now();
             if (previous != null && seconds - lastSeconds < MinIntervalSeconds) return last;
             var current = read();
+            var names = new Dictionary<int, string>(current.Count);
+            foreach (var p in current) if (p.Name.Length > 0) names[p.Pid] = p.Name;
+            ProcessNames.Listed = names;
             if (previous == null)
             {
                 previous = Index(current);

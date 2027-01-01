@@ -184,11 +184,15 @@ namespace MemDoctor
         class Entry { public string Name = "", Path; public DateTime Time; }
         static readonly ConcurrentDictionary<int, Entry> cache = new ConcurrentDictionary<int, Entry>();
 
+        // dwm.exe처럼 권한이 없어 열 수 없는 프로세스는 마지막 프로세스 목록의 이름을 쓴다.
+        internal static volatile Dictionary<int, string> Listed = new Dictionary<int, string>();
+
         public static string Get(int pid)
         {
             if (pid == 0) return "Idle";
             if (pid == 4) return "System";
-            return Cached(pid).Name;
+            var e = Cached(pid); string name;
+            return e.Path == null && Listed.TryGetValue(pid, out name) ? name : e.Name;
         }
 
         public static string PathOf(int pid)

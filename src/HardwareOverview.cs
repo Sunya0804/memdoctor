@@ -186,11 +186,12 @@ namespace MemDoctor
         public int HeightFor(int width) { return S(Pad * 2 + TitleHeight + RowGap + RowHeight * Lines); }
         public void Set(string note, string empty, List<ProgramTopEntry> entries)
         {
+            string chosen = selected >= 0 && selected < items.Count ? items[selected].Target : null;
             this.note = note ?? ""; this.empty = empty ?? ""; items = entries ?? new List<ProgramTopEntry>();
-            if (selected >= items.Count) selected = items.Count - 1;
+            if (chosen != null) selected = items.FindIndex(i => i.Target == chosen); // 순위가 바뀌어도 고른 프로그램을 따라간다
             if (hover >= items.Count) hover = -1;
             if (Focused && selected < 0 && items.Count > 0) selected = 0;
-            tip.SetToolTip(this, null); shownTip = null; Cursor = Cursors.Default;
+            if (hover < 0 && shownTip != null) { tip.SetToolTip(this, null); shownTip = null; Cursor = Cursors.Default; }
             AccessibleName = title + ": " + (items.Count == 0 ? this.empty : string.Join(", ", items.Select(i => i.Name + " " + i.Value)));
             Invalidate();
         }
