@@ -11,8 +11,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("메모리 닥터")]
 [assembly: AssemblyProduct("메모리 닥터")]
 [assembly: AssemblyDescription("PC 메모리 사용량 진단 및 정리")]
-[assembly: AssemblyVersion("1.2.0.0")]
-[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.2.1.0")]
+[assembly: AssemblyFileVersion("1.2.1.0")]
 // exe 옆에 둔 가짜 DLL 대신 System32의 DLL만 읽는다.
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
