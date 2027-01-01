@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 
 // 1단계 UI 개편용 백엔드 검증: 설정 저장, 관리자 재실행 인수, 홈 진단, 메모리 기록.
 // 관리자 재실행은 UAC 창이 뜨므로 실제로 실행하지 않고 인수 조립만 검사한다.
@@ -24,6 +27,121 @@ namespace MemDoctor.Tests
             yield return T("테마: 창 제목 표시줄·컨트롤 적용", ThemeApplyReal);
             yield return T("업데이트: 버전 해석·서명 확인", UpdateVerify);
             yield return T("업데이트: 파일 교체·실패 시 원상복구", () => UpdateSwap(outDir));
+            yield return T("업데이트: 실행 직전 서명·버전 다시 확인과 되돌리기", () => UpdateApplyVerified(outDir));
+            yield return T("시작 보안: DLL 검색 경로를 System32로 제한", DllSearchPath);
+        }
+
+        static void DllSearchPath()
+        {
+            var attr = (DefaultDllImportSearchPathsAttribute)Attribute.GetCustomAttribute(typeof(Program).Assembly, typeof(DefaultDllImportSearchPathsAttribute));
+            Check(attr != null, "DefaultDllImportSearchPaths 특성 없음");
+            Equal(DllImportSearchPath.System32, attr.Paths, "DLL 검색 경로");
+        }
+
+        static void UpdateApplyVerified(string outDir)
+        {
+            string dir = Path.Combine(outDir, "update-verified");
+            Directory.CreateDirectory(dir);
+            string running;
+            using (var p = Process.GetCurrentProcess()) running = p.MainModule.FileName;
+            byte[] good = File.ReadAllBytes(running);
+            Version version = AppUpdater.ParseVersion(FileVersionInfo.GetVersionInfo(running).FileVersion);
+            Check(version != null, "시험용 파일 버전");
+
+            using (var rsa = new RSACryptoServiceProvider(2048))
+            {
+                string pub = rsa.ToXmlString(false);
+                byte[] sig = rsa.SignData(good, "SHA256");
+
+                // 맞는 파일: 다시 확인을 통과하고 시작 동작이 불린다
+                string okDir = Path.Combine(dir, "ok");
+                Directory.CreateDirectory(okDir);
+                string exe = Path.Combine(okDir, "MemDoctor.exe"), fresh = exe + ".new";
+                File.WriteAllText(exe, "old");
+                File.WriteAllBytes(fresh, good);
+                bool started = false; ProcessStartInfo startedWith = null;
+                string error;
+                bool ok = AppUpdater.ApplyVerified(exe, fresh, sig, version, pub, psi => { started = true; startedWith = psi; }, out error);
+                Check(ok, "맞는 파일 통과: " + error);
+                Check(started && startedWith.FileName == exe && startedWith.Arguments.Contains(AppUpdater.WaitPidArgument), "시작 동작 호출");
+                Check(File.ReadAllBytes(exe).SequenceEqual(good), "새 파일이 제자리에");
+                Equal("old", File.ReadAllText(exe + ".old"), "옛 파일은 .old로");
+                Check(!File.Exists(fresh), ".new 없어짐");
+
+                // 바뀐 파일: 서명이 맞지 않아 실행하지 않고 옛 파일로 되돌린다
+                string badDir = Path.Combine(dir, "tampered");
+                Directory.CreateDirectory(badDir);
+                string badExe = Path.Combine(badDir, "MemDoctor.exe"), badNew = badExe + ".new";
+                File.WriteAllText(badExe, "old");
+                var tampered = (byte[])good.Clone();
+                tampered[tampered.Length - 1] ^= 0xFF;
+                File.WriteAllBytes(badNew, tampered);
+                started = false;
+                ok = AppUpdater.ApplyVerified(badExe, badNew, sig, version, pub, psi => { started = true; }, out error);
+                Check(!ok && error != null && error.Contains("서명"), "바뀐 파일 거부: " + error);
+                Check(error.Contains("되돌렸"), "되돌림 안내: " + error);
+                Check(!started, "바뀐 파일은 실행하지 않음");
+                Equal("old", File.ReadAllText(badExe), "옛 파일로 되돌림");
+                Check(!File.Exists(badNew) && !File.Exists(badExe + ".old"), "임시 파일 정리");
+
+                // 버전이 다르면 실행하지 않고 옛 파일로 되돌린다
+                string verDir = Path.Combine(dir, "version");
+                Directory.CreateDirectory(verDir);
+                string verExe = Path.Combine(verDir, "MemDoctor.exe"), verNew = verExe + ".new";
+                File.WriteAllText(verExe, "old");
+                File.WriteAllBytes(verNew, good);
+                started = false;
+                ok = AppUpdater.ApplyVerified(verExe, verNew, sig, new Version(99, 0, 0, 0), pub, psi => { started = true; }, out error);
+                Check(!ok && error != null && error.Contains("버전") && error.Contains("되돌렸"), "버전 불일치 거부: " + error);
+                Check(!started, "버전이 다른 파일은 실행하지 않음");
+                Equal("old", File.ReadAllText(verExe), "옛 파일로 되돌림");
+                Check(!File.Exists(verNew) && !File.Exists(verExe + ".old"), "임시 파일 정리");
+
+                // 서명 없이(확인 절차를 건너뛰고) 실행하려 하면 거부하고 파일을 건드리지 않는다
+                string noDir = Path.Combine(dir, "unsigned");
+                Directory.CreateDirectory(noDir);
+                string noExe = Path.Combine(noDir, "MemDoctor.exe"), noNew = noExe + ".new";
+                File.WriteAllText(noExe, "old");
+                File.WriteAllBytes(noNew, good);
+                started = false;
+                ok = AppUpdater.ApplyVerified(noExe, noNew, null, version, pub, psi => { started = true; }, out error);
+                Check(!ok && error != null && !started, "확인한 서명 없음 거부");
+                Equal("old", File.ReadAllText(noExe), "옛 파일 유지");
+                Check(File.Exists(noNew), "새 파일 유지");
+
+                // 실행 동작이 실패하면 옛 파일로 되돌린다
+                string failDir = Path.Combine(dir, "start-fail");
+                Directory.CreateDirectory(failDir);
+                string failExe = Path.Combine(failDir, "MemDoctor.exe"), failNew = failExe + ".new";
+                File.WriteAllText(failExe, "old");
+                File.WriteAllBytes(failNew, good);
+                ok = AppUpdater.ApplyVerified(failExe, failNew, sig, version, pub, psi => { throw new InvalidOperationException("시작 실패 시험"); }, out error);
+                Check(!ok && error != null && error.Contains("실행 실패"), "시작 실패: " + error);
+                Equal("old", File.ReadAllText(failExe), "옛 파일로 되돌림");
+                Check(!File.Exists(failExe + ".old"), ".old 정리");
+
+                // 확인 중에는 쓰기, 이름 바꾸기, 삭제를 막는다
+                string lockDir = Path.Combine(dir, "lock");
+                Directory.CreateDirectory(lockDir);
+                string locked = Path.Combine(lockDir, "MemDoctor.exe");
+                File.WriteAllBytes(locked, good);
+                using (var held = AppUpdater.OpenVerified(locked, sig, version, pub, out error))
+                {
+                    Check(held != null, "파일 열기: " + error);
+                    bool blocked = false;
+                    try { using (var w = new FileStream(locked, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)) { } }
+                    catch (IOException) { blocked = true; }
+                    catch (UnauthorizedAccessException) { blocked = true; }
+                    Check(blocked, "열린 동안 쓰기 차단");
+                    blocked = false;
+                    try { File.Move(locked, locked + ".moved"); } catch (IOException) { blocked = true; } catch (UnauthorizedAccessException) { blocked = true; }
+                    Check(blocked && File.Exists(locked), "열린 동안 이름 바꾸기 차단");
+                    blocked = false;
+                    try { File.Delete(locked); } catch (IOException) { blocked = true; } catch (UnauthorizedAccessException) { blocked = true; }
+                    Check(blocked && File.Exists(locked), "열린 동안 삭제 차단");
+                }
+                File.Delete(locked); // 핸들을 닫으면 지울 수 있다
+            }
         }
 
         static void UpdateVerify()

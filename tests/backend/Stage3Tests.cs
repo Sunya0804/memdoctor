@@ -23,6 +23,8 @@ namespace MemDoctor.Tests
             yield return T("시작 프로그램: 명령 해석·상태 값", StartupParsing);
             yield return T("시작 프로그램: 실제 목록 (읽기만)", StartupReal);
             yield return T("자동 시작: 작업 인수·상태 해석 (등록 안 함)", AutostartQuery);
+            yield return T("자동 시작: Program Files 경로 판단·다시 등록 결정", AutostartDecision);
+            yield return T("자동 시작: 사본 복사·시작 시 다시 등록 (가짜 폴더)", () => AutostartRepairFake(outDir));
         }
 
         static KeyValuePair<string, Action> T(string n, Action a) { return new KeyValuePair<string, Action>(n, a); }
@@ -289,6 +291,188 @@ namespace MemDoctor.Tests
             var real = AppAutostart.Query(); // 실제 schtasks 조회 (읽기만)
             Check(real.Error == null, "실제 조회 오류: " + real.Error);
             Console.WriteLine("      자동 시작 작업 " + (real.Registered ? "있음 (" + real.Command + ")" : "없음"));
+        }
+
+        static void AutostartDecision()
+        {
+            string pf = @"C:\Program Files";
+            Check(AppAutostart.IsUnderProgramFiles(@"C:\Program Files\MemDoctor\MemDoctor.exe", pf), "Program Files 아래");
+            Check(!AppAutostart.IsUnderProgramFiles(@"C:\Program Files Fake\MemDoctor\MemDoctor.exe", pf), "Program Files Fake 거부");
+            Check(!AppAutostart.IsUnderProgramFiles(@"C:\Program Files Fake\", pf), "Program Files Fake 폴더 거부");
+            Check(!AppAutostart.IsUnderProgramFiles(@"C:\Program Files\MemDoctor\..\..\Users\evil\MemDoctor.exe", pf), "..로 벗어남 거부");
+            Check(!AppAutostart.IsUnderProgramFiles(@"C:\Program Files\MemDoctor\..\..\Windows\MemDoctor.exe", pf), ".. 다른 곳 거부");
+            Check(!AppAutostart.IsUnderProgramFiles(@"C:\Program Files\.. \Users\evil.exe", pf), ".. 뒤 공백 거부");
+            Check(!AppAutostart.IsUnderProgramFiles(@"MemDoctor\MemDoctor.exe", pf), "상대 경로 거부");
+            Check(!AppAutostart.IsUnderProgramFiles(@"..\Program Files\MemDoctor\MemDoctor.exe", pf), ".. 상대 경로 거부");
+            Check(!AppAutostart.IsUnderProgramFiles(@"C:\Program Files", pf), "Program Files 폴더 자체 거부");
+            Check(AppAutostart.IsUnderProgramFiles(@"c:\program files\memdoctor\memdoctor.exe", @"C:\Program Files\"), "대소문자·끝 구분자 무시");
+            Check(AppAutostart.IsUnderProgramFiles(@"C:\Program Files\Tools\..\MemDoctor\MemDoctor.exe", pf), ".. 안에서 정규화");
+            Check(!AppAutostart.IsUnderProgramFiles("", pf) && !AppAutostart.IsUnderProgramFiles(null, pf), "빈 경로 거부");
+            Check(!AppAutostart.IsUnderProgramFiles(@"C:\Program Files\MemDoctor\MemDoctor.exe", ""), "Program Files 빈 값 거부");
+            Check(!AppAutostart.IsUnderProgramFiles(@"C:\Program Files\MemDoctor\MemDoctor.exe", null), "Program Files null 거부");
+
+            Equal(@"C:\Program Files\MemDoctor\MemDoctor.exe", AppAutostart.TargetPath(@"D:\portable\MemDoctor.exe", pf), "밖이면 사본 경로");
+            Equal(@"C:\Program Files\Tools\MemDoctor.exe", AppAutostart.TargetPath(@"C:\Program Files\Tools\MemDoctor.exe", pf), "안이면 그대로");
+
+            var older = new Version(1, 0, 0, 0); var newer = new Version(2, 0, 0, 0);
+            Equal(AppAutostart.RepairAction.None, AppAutostart.DecideRepair(false, true, @"C:\Users\a\MemDoctor.exe", @"C:\Users\a\MemDoctor.exe", pf, newer, older), "등록 안 됨");
+            Equal(AppAutostart.RepairAction.None, AppAutostart.DecideRepair(true, false, @"C:\Users\a\MemDoctor.exe", @"C:\Users\a\MemDoctor.exe", pf, newer, older), "꺼 둔 작업 유지");
+            Equal(AppAutostart.RepairAction.Reregister, AppAutostart.DecideRepair(true, true, @"C:\Users\a\MemDoctor.exe", @"C:\Users\a\MemDoctor.exe", pf, newer, newer), "안전하지 않은 경로 다시 등록");
+            Equal(AppAutostart.RepairAction.None, AppAutostart.DecideRepair(true, true, @"C:\Program Files\MemDoctor\MemDoctor.exe", @"C:\Program Files\MemDoctor\MemDoctor.exe", pf, newer, newer), "사본 스스로 실행 중");
+            Equal(AppAutostart.RepairAction.ReplaceCopy, AppAutostart.DecideRepair(true, true, @"C:\Program Files\MemDoctor\MemDoctor.exe", @"D:\portable\MemDoctor.exe", pf, newer, older), "지금 exe가 더 높으면 사본 바꿈");
+            Equal(AppAutostart.RepairAction.None, AppAutostart.DecideRepair(true, true, @"C:\Program Files\MemDoctor\MemDoctor.exe", @"D:\portable\MemDoctor.exe", pf, older, newer), "지금 exe가 낮으면 그대로");
+            Equal(AppAutostart.RepairAction.None, AppAutostart.DecideRepair(true, true, @"C:\Program Files\MemDoctor\MemDoctor.exe", @"D:\portable\MemDoctor.exe", pf, newer, newer), "같으면 그대로");
+            Equal(AppAutostart.RepairAction.ReplaceCopy, AppAutostart.DecideRepair(true, true, @"C:\Program Files\MemDoctor\MemDoctor.exe", @"D:\portable\MemDoctor.exe", pf, newer, null), "사본 버전을 모르면 바꿈");
+            Check(AppAutostart.ShouldReplaceCopy(newer, older) && !AppAutostart.ShouldReplaceCopy(older, newer) && !AppAutostart.ShouldReplaceCopy(newer, newer), "ShouldReplaceCopy");
+        }
+
+        static void AutostartRepairFake(string outDir)
+        {
+            string dir = Path.Combine(outDir, "autostart-fake-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(dir);
+            string fakePf = Path.Combine(dir, "Program Files");
+            string safeCopy = AppAutostart.InstallPath(fakePf);
+            string portable = Path.Combine(dir, "portable", "MemDoctor.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(portable));
+            File.WriteAllText(portable, "new-build");
+
+            var oldRun = AppAutostart.RunSchtasks;
+            var oldAdmin = AppAutostart.IsAdmin;
+            var oldSelf = AppAutostart.SelfPath;
+            var oldPf = AppAutostart.ProgramFiles;
+            var oldVersion = AppAutostart.ReadVersion;
+            try
+            {
+                var calls = new List<string>();
+                string registered = null; // null이면 작업 없음
+                bool enabled = true;
+                var versions = new Dictionary<string, Version>(StringComparer.OrdinalIgnoreCase);
+                AppAutostart.IsAdmin = () => true;
+                AppAutostart.SelfPath = () => portable;
+                AppAutostart.ProgramFiles = () => fakePf;
+                AppAutostart.ReadVersion = path =>
+                {
+                    Version v;
+                    return path != null && versions.TryGetValue(path, out v) ? v : null;
+                };
+                AppAutostart.RunSchtasks = a =>
+                {
+                    calls.Add(string.Join(" ", a));
+                    if (a[0] == "/Query")
+                    {
+                        if (registered == null) return Tuple.Create(1, "오류: 작업 없음");
+                        return Tuple.Create(0, "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Settings><Enabled>" + (enabled ? "true" : "false") + "</Enabled></Settings><Actions><Exec><Command>\"" + registered + "\"</Command><Arguments>--tray</Arguments></Exec></Actions></Task>");
+                    }
+                    if (a[0] == "/Create")
+                    {
+                        string tr = a[Array.IndexOf(a, "/TR") + 1];
+                        registered = tr.Substring(1, tr.IndexOf('"', 1) - 1);
+                        enabled = true;
+                        return Tuple.Create(0, "");
+                    }
+                    if (a[0] == "/Delete") { registered = null; return Tuple.Create(0, ""); }
+                    return Tuple.Create(0, "");
+                };
+                var v1 = new Version(1, 0, 0, 0); var v2 = new Version(2, 0, 0, 0); var v3 = new Version(3, 0, 0, 0);
+                versions[portable] = v2;
+                string error;
+
+                // 작업이 없으면 아무것도 하지 않는다
+                AppAutostart.Repair();
+                Check(calls.Count == 1 && calls[0].StartsWith("/Query"), "작업 없음: 조회만");
+                Check(!File.Exists(safeCopy), "작업 없으면 사본 안 만듦");
+
+                // 꺼 둔 작업은 켜지 않는다
+                registered = portable; enabled = false; calls.Clear();
+                AppAutostart.Repair();
+                Check(calls.Count == 1 && calls[0].StartsWith("/Query"), "꺼 둔 작업: 조회만");
+                Check(!File.Exists(safeCopy), "꺼 둔 작업이면 사본 안 만듦");
+
+                // 안전하지 않은 경로로 켜져 있고 사본이 없으면 복사하고 다시 등록한다
+                registered = portable; enabled = true; calls.Clear();
+                AppAutostart.Repair();
+                Equal(safeCopy, registered, "사본 경로로 다시 등록");
+                Equal("new-build", File.ReadAllText(safeCopy), "사본 내용");
+                Check(calls.Count == 2 && calls[0].StartsWith("/Query") && calls[1].StartsWith("/Create"), "조회 후 등록: " + string.Join(" | ", calls));
+                Check(!File.Exists(safeCopy + ".new") && !File.Exists(safeCopy + ".old"), "임시 파일 없음");
+
+                // 사본으로 등록된 상태는 화면에서 정상으로 본다
+                var st = AppAutostart.Query();
+                Check(st.Registered && st.Enabled && st.SafePath && !st.PointsToThisExe && st.Error == null, "사본 등록 상태 해석");
+
+                // 사본이 이미 더 높은 버전이면 그대로 두고 그 경로를 등록한다
+                File.WriteAllText(safeCopy, "newer-build");
+                versions[safeCopy] = v3;
+                registered = portable; calls.Clear();
+                AppAutostart.Repair();
+                Equal(safeCopy, registered, "높은 버전 사본 등록");
+                Equal("newer-build", File.ReadAllText(safeCopy), "높은 사본 유지");
+                Check(calls.Count == 2 && calls[1].StartsWith("/Create"), "다시 등록 호출");
+
+                // 사본으로 등록돼 있고 지금 exe가 더 높으면 작업은 그대로, 사본 파일만 바꾼다
+                File.WriteAllText(safeCopy, "old-build");
+                versions[safeCopy] = v1;
+                registered = safeCopy; calls.Clear();
+                AppAutostart.Repair();
+                Equal(safeCopy, registered, "작업은 그대로");
+                Equal("new-build", File.ReadAllText(safeCopy), "사본을 새 버전으로 교체");
+                Check(calls.Count == 1 && calls[0].StartsWith("/Query"), "파일만 교체: " + string.Join(" | ", calls));
+                versions[safeCopy] = v2;
+
+                // 사본으로 등록돼 있고 지금 exe가 같거나 낮으면 그대로 둔다
+                File.WriteAllText(safeCopy, "same-build");
+                registered = safeCopy; calls.Clear();
+                AppAutostart.Repair();
+                Equal("same-build", File.ReadAllText(safeCopy), "같은 버전 사본 유지");
+                Check(calls.Count == 1, "바꿀 것 없음");
+
+                // 꺼 두기: 작업만 지우고 사본은 남긴다
+                registered = safeCopy; enabled = true; calls.Clear();
+                Check(AppAutostart.Set(false, out error), "끄기: " + error);
+                Check(registered == null && calls.Any(c => c.StartsWith("/Delete")), "작업 삭제");
+                Check(File.Exists(safeCopy), "사본 유지");
+
+                // 켜기: Program Files 밖 exe는 사본으로 복사해 등록한다
+                versions[safeCopy] = v1;
+                calls.Clear();
+                Check(AppAutostart.Set(true, out error), "켜기: " + error);
+                Equal(safeCopy, registered, "사본 경로 등록");
+                Equal("new-build", File.ReadAllText(safeCopy), "켤 때 사본 복사");
+                Check(calls.Any(c => c.StartsWith("/Create")), "등록 호출");
+
+                // 켜기: 지금 exe가 Program Files 아래면 그대로 등록한다
+                Directory.CreateDirectory(Path.Combine(fakePf, "Tools"));
+                string inPf = Path.Combine(fakePf, "Tools", "MemDoctor.exe");
+                File.WriteAllText(inPf, "in-program-files");
+                AppAutostart.SelfPath = () => inPf;
+                calls.Clear(); registered = null;
+                Check(AppAutostart.Set(true, out error), "Program Files 안 켜기: " + error);
+                Equal(inPf, registered, "그대로 등록");
+                Check(!File.Exists(safeCopy + ".new"), "복사 안 함");
+
+                // 복사에 실패하면 등록하지 않고 이유를 알린다
+                AppAutostart.SelfPath = () => portable;
+                string blocked = Path.Combine(dir, "blocked");
+                File.WriteAllText(blocked, "파일이라 폴더를 만들 수 없다");
+                AppAutostart.ProgramFiles = () => blocked;
+                calls.Clear(); registered = null;
+                Check(!AppAutostart.Set(true, out error) && error != null && error.Contains("복사"), "복사 실패 안내: " + error);
+                Check(registered == null && calls.Count == 0, "복사 실패면 등록 안 함");
+
+                // 사본이 실행 중이어도 바꿔 끼울 수 있다
+                AppAutostart.ProgramFiles = () => fakePf;
+                File.WriteAllText(safeCopy, "running-build");
+                using (var running = new FileStream(safeCopy, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                {
+                    Check(AppAutostart.CopyToInstall(portable, safeCopy, out error), "실행 중 사본 교체: " + error);
+                }
+                Equal("new-build", File.ReadAllText(safeCopy), "실행 중 사본 내용");
+            }
+            finally
+            {
+                AppAutostart.RunSchtasks = oldRun; AppAutostart.IsAdmin = oldAdmin; AppAutostart.SelfPath = oldSelf;
+                AppAutostart.ProgramFiles = oldPf; AppAutostart.ReadVersion = oldVersion;
+            }
         }
     }
 }

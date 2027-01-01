@@ -290,6 +290,7 @@ namespace MemDoctor
     {
         public const string TaskName = "MemDoctor";
         public const string TrayArgument = "--tray";
+        const string ProductFolder = "MemDoctor", ExeName = "MemDoctor.exe";
 
         internal static Func<string[], Tuple<int, string>> RunSchtasks = args =>
         {
@@ -308,24 +309,90 @@ namespace MemDoctor
             }
         };
 
+        // 테스트에서 실제 Program Files, 실행 파일, 관리자 권한 대신 다른 값을 쓰도록 바꿀 수 있다.
+        internal static Func<bool> IsAdmin = () => AppElevation.IsAdmin;
+        internal static Func<string> SelfPath = () =>
+        {
+            using (var self = Process.GetCurrentProcess()) return self.MainModule.FileName;
+        };
+        internal static Func<string> ProgramFiles = () => Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        internal static Func<string, Version> ReadVersion = path =>
+        {
+            try { return AppUpdater.ParseVersion(FileVersionInfo.GetVersionInfo(path).FileVersion); }
+            catch { return null; }
+        };
+
         static Encoding OemEncoding()
         {
             try { return Encoding.GetEncoding(System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage); }
             catch { return Encoding.Default; }
         }
 
-        static string SelfPath()
-        {
-            using (var self = Process.GetCurrentProcess()) return self.MainModule.FileName;
-        }
-
         public class Status
         {
             public bool Registered;     // 작업이 있음
             public bool Enabled;        // 작업이 켜져 있음
-            public bool PointsToThisExe;// 지금 실행 중인 exe를 가리킴 (exe를 옮겼으면 false → 다시 등록 권장)
+            public bool PointsToThisExe;// 지금 실행 중인 exe를 가리킴
+            public bool SafePath;       // Program Files 아래 exe를 가리킴 (사본으로 등록된 정상 상태)
             public string Command = ""; // 작업에 등록된 실행 파일
             public string Error;        // 상태를 읽지 못한 이유
+        }
+
+        // Program Files 폴더 안의 절대 경로인지. 'C:\Program Files Fake'나 ..로 벗어나는 경로와 상대 경로는 아니다.
+        internal static bool IsUnderProgramFiles(string path, string programFiles)
+        {
+            if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(programFiles)) return false;
+            try
+            {
+                if (!Path.IsPathRooted(path) || !Path.IsPathRooted(programFiles)) return false;
+                string root = Path.GetFullPath(programFiles).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                if (root.Length == 0) return false;
+                string full = Path.GetFullPath(path);
+                foreach (var part in full.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))
+                    if (part.EndsWith(" ", StringComparison.Ordinal) || part.EndsWith(".", StringComparison.Ordinal)) return false;
+                return full.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception) { return false; }
+        }
+
+        internal static bool SamePath(string a, string b)
+        {
+            if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
+            try
+            {
+                return Path.IsPathRooted(a) && Path.IsPathRooted(b) &&
+                    string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+            }
+            catch (Exception) { return false; }
+        }
+
+        internal static string InstallPath(string programFiles)
+        {
+            return Path.Combine(programFiles, ProductFolder, ExeName);
+        }
+
+        // 지금 exe가 Program Files 아래면 그 경로를, 아니면 Program Files의 사본 경로를 등록 대상으로 고른다.
+        internal static string TargetPath(string selfPath, string programFiles)
+        {
+            return IsUnderProgramFiles(selfPath, programFiles) ? Path.GetFullPath(selfPath) : InstallPath(programFiles);
+        }
+
+        // 지금 exe가 사본보다 높은 버전이거나 사본이 없으면 사본을 새로 만든다. 낮거나 같으면 그대로 둔다.
+        internal static bool ShouldReplaceCopy(Version selfVersion, Version copyVersion)
+        {
+            return copyVersion == null || (selfVersion != null && selfVersion > copyVersion);
+        }
+
+        internal enum RepairAction { None, ReplaceCopy, Reregister }
+
+        // 시작할 때 자동 시작 작업을 손볼지 판단한다. schtasks와 파일은 건드리지 않는다.
+        internal static RepairAction DecideRepair(bool registered, bool enabled, string command, string selfPath, string programFiles, Version selfVersion, Version registeredVersion)
+        {
+            if (!registered || !enabled) return RepairAction.None;
+            if (!IsUnderProgramFiles(command, programFiles)) return RepairAction.Reregister;
+            if (SamePath(command, selfPath)) return RepairAction.None;
+            if (ShouldReplaceCopy(selfVersion, registeredVersion)) return RepairAction.ReplaceCopy;
+            return RepairAction.None;
         }
 
         // 읽기만 한다 (schtasks /Query, 약 0.1~0.5초). 백그라운드에서 부를 것.
@@ -348,8 +415,8 @@ namespace MemDoctor
                 st.Enabled = enabled == null || enabled.InnerText.Trim() != "false";
                 var cmd = doc.SelectSingleNode("//t:Actions/t:Exec/t:Command", ns);
                 st.Command = cmd == null ? "" : cmd.InnerText.Trim().Trim('"');
-                string self = SelfPath();
-                st.PointsToThisExe = string.Equals(Path.GetFullPath(st.Command), Path.GetFullPath(self), StringComparison.OrdinalIgnoreCase);
+                st.PointsToThisExe = SamePath(st.Command, SelfPath());
+                st.SafePath = IsUnderProgramFiles(st.Command, ProgramFiles());
             }
             catch (Exception ex) { st.Error = ex.Message; }
             return st;
@@ -360,15 +427,78 @@ namespace MemDoctor
             return new[] { "/Create", "/TN", TaskName, "/TR", "\"" + exe + "\" " + TrayArgument, "/SC", "ONLOGON", "/RL", "HIGHEST", "/DELAY", "0000:30", "/F" };
         }
 
-        // 켜기: 지금 exe를 로그온 30초 뒤 트레이로 실행하는 작업을 만든다(있으면 덮어씀). 끄기: 작업 삭제. 관리자 권한 필요.
+        // 같은 폴더의 .new에 복사한 뒤 AppUpdater.Swap으로 바꾼다. 사본이 실행 중이어도 이름을 바꿔 교체할 수 있다.
+        internal static bool CopyToInstall(string source, string target, out string error)
+        {
+            string fresh = target + ".new";
+            try
+            {
+                string dir = Path.GetDirectoryName(target);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.Copy(source, fresh, true);
+                if (File.Exists(target))
+                {
+                    if (!AppUpdater.Swap(target, fresh, out error))
+                    {
+                        try { File.Delete(fresh); } catch { }
+                        return false;
+                    }
+                    try { File.Delete(target + ".old"); } catch { } // 실행 중인 사본이면 다음 시작 때 지운다
+                }
+                else File.Move(fresh, target);
+                error = null;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(fresh)) File.Delete(fresh); } catch { }
+                error = "Program Files에 복사하지 못했습니다: " + ex.Message;
+                return false;
+            }
+        }
+
+        // 시작할 때 한 번: 안전하지 않은 경로로 등록된 작업을 Program Files 사본으로 다시 등록한다.
+        // 꺼 둔 작업은 켜지 않는다.
+        internal static void Repair()
+        {
+            var st = Query();
+            if (!st.Registered || st.Error != null || !st.Enabled) return;
+            string self = SelfPath(), programFiles = ProgramFiles();
+            Version selfVersion = ReadVersion(self);
+            Version registeredVersion = IsUnderProgramFiles(st.Command, programFiles) ? ReadVersion(st.Command) : null;
+            var action = DecideRepair(st.Registered, st.Enabled, st.Command, self, programFiles, selfVersion, registeredVersion);
+            string error;
+            if (action == RepairAction.Reregister)
+            {
+                string target = TargetPath(self, programFiles);
+                if (!SamePath(target, self) && ShouldReplaceCopy(selfVersion, ReadVersion(target)) && !CopyToInstall(self, target, out error)) return;
+                RunSchtasks(CreateArguments(target));
+            }
+            else if (action == RepairAction.ReplaceCopy) CopyToInstall(self, st.Command, out error);
+        }
+
+        // 관리자 권한으로 시작하면 백그라운드에서 한 번 위 방식을 다시 등록한다.
+        public static void RepairOnStartup()
+        {
+            if (!IsAdmin()) return;
+            System.Threading.Tasks.Task.Run(() => { try { Repair(); } catch { } });
+        }
+
+        // 켜기: 지금 exe가 Program Files 아래면 그대로, 아니면 사본으로 복사해 로그온 30초 뒤 트레이로 실행하는 작업을 만든다.
+        // 끄기: 작업만 지우고 사본은 남긴다. 관리자 권한 필요.
         public static bool Set(bool enabled, out string error)
         {
             error = null;
-            if (!AppElevation.IsAdmin) { error = "Windows 시작 시 실행을 바꾸려면 관리자 권한으로 실행해야 합니다."; return false; }
+            if (!IsAdmin()) { error = "Windows 시작 시 실행을 바꾸려면 관리자 권한으로 실행해야 합니다."; return false; }
             try
             {
                 Tuple<int, string> r;
-                if (enabled) r = RunSchtasks(CreateArguments(SelfPath()));
+                if (enabled)
+                {
+                    string self = SelfPath(), target = TargetPath(self, ProgramFiles());
+                    if (!SamePath(target, self) && !CopyToInstall(self, target, out error)) return false;
+                    r = RunSchtasks(CreateArguments(target));
+                }
                 else
                 {
                     if (!Query().Registered) return true;
