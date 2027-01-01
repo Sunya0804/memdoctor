@@ -496,7 +496,7 @@ namespace MemDoctor
                 if (enabled)
                 {
                     string self = SelfPath(), target = TargetPath(self, ProgramFiles());
-                    if (!SamePath(target, self) && !CopyToInstall(self, target, out error)) return false;
+                    if (!SamePath(target, self) && ShouldReplaceCopy(ReadVersion(self), ReadVersion(target)) && !CopyToInstall(self, target, out error)) return false;
                     r = RunSchtasks(CreateArguments(target));
                 }
                 else
