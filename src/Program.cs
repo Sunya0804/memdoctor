@@ -10,8 +10,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("메모리 닥터")]
 [assembly: AssemblyProduct("메모리 닥터")]
 [assembly: AssemblyDescription("PC 메모리 사용량 진단 및 정리")]
-[assembly: AssemblyVersion("1.1.1.0")]
-[assembly: AssemblyFileVersion("1.1.1.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 namespace MemDoctor
 {
