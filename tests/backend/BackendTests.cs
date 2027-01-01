@@ -22,6 +22,7 @@ namespace MemDoctor.Tests
             Console.OutputEncoding = System.Text.Encoding.UTF8;
             outDir = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "memdoctor-backend-tests");
             Directory.CreateDirectory(outDir);
+            outDir = Path.GetFullPath(outDir); // GitHub의 TEMP는 짧은 이름(RUNNER~1)이라 만든 뒤 긴 이름으로 푼다
             var tests = new List<KeyValuePair<string, Action>>
             {
                 T("Query: 재시도 한도에서 멈춤 (ret=0)", Query_RetriesExhausted),

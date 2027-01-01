@@ -499,6 +499,11 @@ namespace MemDoctor.Tests
                 var mine = after.FirstOrDefault(x => string.Equals(x.Name, expected, StringComparison.OrdinalIgnoreCase));
                 Check(mine != null, "자기 프로그램 묶음이 없음: " + expected);
                 Check(mine.WriteBps.HasValue, "디스크 쓰기 값을 읽지 못함");
+                if (ProcessSampler.ReadNative().All(p => p.ReadBytes == 0 && p.WriteBytes == 0))
+                {
+                    Console.WriteLine("      이 Windows는 프로세스별 디스크 사용량을 세지 않음 (서버용 Windows)");
+                    return;
+                }
                 Check(mine.WriteBps.Value > 1024 * 1024, "임시 파일 쓰기 속도가 너무 작음: " + mine.WriteBps.Value);
                 Console.WriteLine("      self " + expected + " processes " + mine.Count + ", write " + mine.WriteBps.Value.ToString("0") + " B/s, cpu " + mine.CpuPercent.ToString("0.0") + "%");
             }
