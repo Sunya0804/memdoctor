@@ -19,7 +19,7 @@ namespace MemDoctor
             public void Dispose() { Close(Handle); Handle = IntPtr.Zero; }
         }
 
-        const uint DELETE = 0x00010000, FILE_READ_ATTRIBUTES = 0x80, FILE_WRITE_ATTRIBUTES = 0x100;
+        const uint FILE_LIST_DIRECTORY = 1, DELETE = 0x00010000, FILE_READ_ATTRIBUTES = 0x80, FILE_WRITE_ATTRIBUTES = 0x100;
         const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2, FILE_SHARE_DELETE = 4;
         const uint OPEN_EXISTING = 3, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000, FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
         const uint FILE_ATTRIBUTE_READONLY = 1, FILE_ATTRIBUTE_DIRECTORY = 0x10, FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
@@ -132,7 +132,7 @@ namespace MemDoctor
             return new Root { Handle = h, Final = final, Path = Normal(final) };
         }
 
-        // 항목 자신(없으면 가장 가까운 상위 폴더)을 열어 실제 경로를 얻는다. 8.3 이름과 중간 정션을 푼 경로다.
+        // 항목 자신(없으면 가장 가까운 상위 폴더 + 나머지 이름)으로 실제 경로를 얻는다. 8.3 이름과 중간 정션을 푼 경로다.
         // 항목 자신이 폴더 링크면 link=true를 돌려주고 null. 열지 못하면 null.
         internal static string ResolveRealPath(string full, out bool link, out int error)
         {
@@ -162,7 +162,7 @@ namespace MemDoctor
                 h = CreateFileW(Win.LongPath(p), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, IntPtr.Zero);
                 if (h != Invalid)
                 {
-                    try { return FinalOf(h); }
+                    try { string real = FinalOf(h); return real == null ? null : JoinFinal(real, full.Substring(p.Length).TrimStart('\\')); }
                     finally { Close(h); }
                 }
                 err = Marshal.GetLastWin32Error();
@@ -182,7 +182,7 @@ namespace MemDoctor
             int err = Marshal.GetLastWin32Error();
             if (err == ERROR_NOT_EMPTY) return err;
             int attrErr;
-            IntPtr attr = Open(fullPath, FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_OPEN_REPARSE_POINT, out attrErr);
+            IntPtr attr = Open(fullPath, FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_OPEN_REPARSE_POINT, out attrErr); // h가 DELETE로 열려 있어 삭제도 공유해야 열린다
             if (attr != Invalid)
             {
                 try
@@ -191,7 +191,8 @@ namespace MemDoctor
                     Info info;
                     if (final != null && string.Equals(final, expectedFinal, StringComparison.OrdinalIgnoreCase) && ReadInfo(attr, out info) && (info.Attributes & FILE_ATTRIBUTE_READONLY) != 0)
                     {
-                        var basic = new FILE_BASIC_INFO { FileAttributes = info.Attributes & ~FILE_ATTRIBUTE_READONLY };
+                        uint rest = info.Attributes & ~FILE_ATTRIBUTE_READONLY;
+                        var basic = new FILE_BASIC_INFO { FileAttributes = rest == 0 ? 0x80 : rest }; // 0은 "바꾸지 않음"이라 NORMAL을 쓴다
                         SetFileInformationByHandle(attr, FileBasicInfo, ref basic, (uint)Marshal.SizeOf(typeof(FILE_BASIC_INFO)));
                     }
                 }
@@ -295,22 +296,43 @@ namespace MemDoctor
             }
         }
 
-        // 선택한 파일 하나. 바로 위 폴더를 공유 삭제 없이 열어 두고, 그 핸들의 실제 경로 + 파일 이름과 파일 핸들의 실제 경로가 같은지 확인한 뒤 지운다.
-        // 지우면 크기를 돌려주고 skipped=false. cutoff보다 최근이면 skipped=true. 실패는 예외.
-        internal static long DeleteFileAt(string path, DateTime cutoff, out bool skipped)
+        // 바로 위 폴더를 열어 둔다. 속성만 여는 핸들은 공유 검사를 받지 않으므로 FILE_LIST_DIRECTORY로 열어야 이름 바꾸기와 삭제가 막힌다.
+        // 경로를 검사한 뒤 바뀌었을 수 있으므로, 연 폴더의 실제 경로로 보호 위치를 다시 확인한다.
+        static IntPtr Pin(string path, bool allowProtected, out string expected)
         {
-            skipped = false;
             string full = Path.GetFullPath(path), name = Path.GetFileName(full), parentPath = Path.GetDirectoryName(full);
             if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(parentPath)) throw new IOException("경로가 올바르지 않음");
             int err;
-            IntPtr parent = Open(parentPath, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_OPEN_REPARSE_POINT, out err);
+            IntPtr parent = Open(parentPath, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_OPEN_REPARSE_POINT, out err);
             if (parent == Invalid) throw Error(err);
             try
             {
                 string parentFinal = FinalOf(parent);
-                Info pinfo;
-                if (parentFinal == null || !ReadInfo(parent, out pinfo) || (pinfo.Attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) throw Changed();
-                string expected = JoinFinal(parentFinal, name);
+                Info info;
+                if (parentFinal == null || !ReadInfo(parent, out info) || (info.Attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) throw Changed();
+                expected = JoinFinal(parentFinal, name);
+                if (!allowProtected) RefuseProtected(expected);
+                return parent;
+            }
+            catch { Close(parent); throw; }
+        }
+
+        static void RefuseProtected(string final)
+        {
+            string reason = StorageCleaner.PlaceReason(Normal(final));
+            if (reason != null) throw new IOException("보호된 위치: " + reason);
+        }
+
+        // 선택한 파일 하나. 바로 위 폴더를 붙잡아 두고, 그 실제 경로 + 파일 이름과 파일 핸들의 실제 경로가 같은지 확인한 뒤 지운다.
+        // 지우면 크기를 돌려주고 skipped=false. cutoff보다 최근이면 skipped=true. 실패는 예외.
+        internal static long DeleteFileAt(string path, DateTime cutoff, out bool skipped, bool allowProtected = false)
+        {
+            skipped = false;
+            int err;
+            string full = Path.GetFullPath(path), expected;
+            IntPtr parent = Pin(path, allowProtected, out expected);
+            try
+            {
                 IntPtr h = Open(full, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_OPEN_REPARSE_POINT, out err);
                 if (h == Invalid) throw Error(err);
                 try
@@ -345,6 +367,7 @@ namespace MemDoctor
                 if ((info.Attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) throw new IOException(StorageCleaner.LinkReason);
                 string final = FinalOf(root);
                 if (final == null) throw Changed();
+                RefuseProtected(final);
                 DeleteDir(root, final, Normal(final), errors, failedFiles);
                 err = MarkDelete(root, Normal(final), final);
                 if (err != 0) throw Error(err);
@@ -397,17 +420,7 @@ namespace MemDoctor
         }
 
         // 휴지통 호출은 경로만 받으므로, 그동안 바로 위 폴더를 공유 삭제 없이 열어 둔다.
-        internal static IntPtr PinParent(string path)
-        {
-            string full = Path.GetFullPath(path), parent = Path.GetDirectoryName(full);
-            if (string.IsNullOrEmpty(parent)) throw new IOException("경로가 올바르지 않음");
-            int error;
-            IntPtr h = Open(parent, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_FLAG_OPEN_REPARSE_POINT, out error);
-            if (h == Invalid) throw Error(error);
-            Info info;
-            if (!ReadInfo(h, out info) || (info.Attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) { Close(h); throw Changed(); }
-            return h;
-        }
+        internal static IntPtr PinParent(string path) { string expected; return Pin(path, false, out expected); }
 
         internal static void Release(IntPtr h) { Close(h); }
     }

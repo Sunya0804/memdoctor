@@ -26,6 +26,7 @@ namespace MemDoctor.Tests
             yield return T("저장소: 정리와 삭제에서 쓰고 있는 프로그램", () => FileLockCleanup(outDir));
             yield return T("저장소: 정리 중 경로 바꿔치기와 정션 거부", () => SafeDeleteSafety(outDir));
             yield return T("저장소: 보호 위치 별칭과 정션 상위 Temp", () => ProtectionAliases(outDir));
+            yield return T("저장소: 폴더 붙잡기와 연 뒤 보호 위치 재확인", () => PinAndRecheck(outDir));
             yield return T("저장소: 선택 삭제 (영구)", () => DeletePermanent(outDir));
             yield return T("저장소: 정리 대상 추정 (읽기만)", EstimateReal);
         }
@@ -450,6 +451,47 @@ namespace MemDoctor.Tests
             res = StorageCleaner.DeleteItems(new[] { new DeleteRequest { Path = tree, IsDirectory = true, ExpectedSize = 62 } }, false, CancellationToken.None);
             Check(res[0].Ok && !Directory.Exists(tree), "폴더 삭제: " + res[0].Error);
             Check(File.Exists(keep) && Directory.Exists(outsideDir), "링크만 지우고 너머는 남김");
+        }
+
+        static void PinAndRecheck(string outDir)
+        {
+            string dir = NewDir(outDir, "pin"), held = Path.Combine(dir, "held"), file = Path.Combine(held, "a.txt");
+            Directory.CreateDirectory(held); File.WriteAllText(file, "x");
+            IntPtr pin = SafeDelete.PinParent(file);
+            try
+            {
+                Throws(() => Directory.Move(held, held + "2"), "붙잡은 폴더는 이름을 바꿀 수 없음");
+                Throws(() => Directory.Move(dir, dir + "2"), "상위 폴더도 이름을 바꿀 수 없음");
+            }
+            finally { SafeDelete.Release(pin); }
+            Directory.Move(held, held + "2"); Directory.Move(held + "2", held);
+
+            // 검사를 통과한 뒤 상위 폴더가 Windows를 가리키게 바뀐 상황. 없는 파일 이름이라 막지 못해도 지워지는 것은 없다.
+            string link = Path.Combine(dir, "link"); bool skipped;
+            Junction(link, Environment.GetEnvironmentVariable("SystemRoot"));
+            try
+            {
+                string target = Path.Combine(link, "System32", "memdoctor-none.tmp");
+                Check(Throws(() => SafeDelete.DeleteFileAt(target, DateTime.MaxValue, out skipped), "파일 삭제").Contains("보호된 위치"), "연 폴더의 실제 경로로 막아야 함");
+                Check(Throws(() => SafeDelete.Release(SafeDelete.PinParent(target)), "휴지통").Contains("보호된 위치"), "휴지통도 막아야 함");
+            }
+            finally { Directory.Delete(link); }
+
+            // 별칭으로 사용자 기본 폴더 자체를 가리켜도 보호한다. 읽기만 한다.
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), users = Path.Combine(dir, "users");
+            Junction(users, Path.GetDirectoryName(profile));
+            try { Check(StorageCleaner.ProtectedReason(Path.Combine(users, Path.GetFileName(profile), "AppData")) != null, "별칭으로 본 사용자 기본 폴더"); }
+            finally { Directory.Delete(users); }
+
+            File.SetAttributes(file, FileAttributes.ReadOnly);
+            Equal(1L, SafeDelete.DeleteFileAt(file, DateTime.MaxValue, out skipped), "읽기 전용 파일 삭제");
+            Check(!File.Exists(file), "지워짐");
+        }
+
+        static string Throws(Action act, string what)
+        {
+            try { act(); } catch (Exception ex) { return ex.Message; }
+            throw new Exception(what + ": 실패해야 함");
         }
 
         static void ProtectionAliases(string outDir)

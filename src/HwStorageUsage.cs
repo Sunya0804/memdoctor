@@ -671,7 +671,7 @@ namespace MemDoctor
                         string real = SafeDelete.ResolveRealPath(Path.GetFullPath(path), out link, out openError);
                         if (link || (real != null && ProtectedRealReason(SafeDelete.Normal(real)) != null)) return;
                     }
-                    long size = SafeDelete.DeleteFileAt(path, cutoff, out bool skipped);
+                    long size = SafeDelete.DeleteFileAt(path, cutoff, out bool skipped, allowProtectedRoot);
                     if (skipped) return;
                     tr.Bytes += size; tr.Files++;
                     return;
@@ -851,6 +851,18 @@ namespace MemDoctor
             if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path) || IsDeviceOrAdminShare(path)) return "경로가 올바르지 않음";
             string full = Normalize(path);
             if (full == null || IsDeviceOrAdminShare(full)) return "경로가 올바르지 않음";
+            string reason = PlaceReason(full);
+            if (reason != null) return reason;
+            // 실제 경로(별칭·정션을 푼 경로)로 한 번 더 확인한다. 항목 자신이 폴더 링크면 기존 LinkReason을 유지한다.
+            bool link; int openError;
+            string real = SafeDelete.ResolveRealPath(full, out link, out openError);
+            if (link) return LinkReason;
+            return real == null ? null : PlaceReason(SafeDelete.Normal(real));
+        }
+
+        // 경로 글자만 보고 판단한다. 별칭이 섞일 수 있으면 실제 경로를 얻어 넘긴다.
+        internal static string PlaceReason(string full)
+        {
             string root = Path.GetPathRoot(full);
             if (string.IsNullOrEmpty(root) || string.Equals(full, Normalize(root), StringComparison.OrdinalIgnoreCase)) return "드라이브 최상위";
 
@@ -874,11 +886,7 @@ namespace MemDoctor
                 if (u.Length == 2 && ProfileFolders.Contains(u[1])) return "사용자 기본 폴더 (안의 파일은 지울 수 있음)";
                 if (u.Length == 3 && string.Equals(u[1], "AppData", StringComparison.OrdinalIgnoreCase)) return "앱 데이터 기본 폴더 (안의 항목은 지울 수 있음)";
             }
-            // 실제 경로(별칭·정션을 푼 경로)로 한 번 더 확인한다. 항목 자신이 폴더 링크면 기존 LinkReason을 유지한다.
-            bool link; int openError;
-            string real = SafeDelete.ResolveRealPath(full, out link, out openError);
-            if (link) return LinkReason;
-            return real == null ? null : ProtectedRealReason(SafeDelete.Normal(real));
+            return null;
         }
 
         // 실제 경로가 보호된 하위 트리(Windows, Program Files, ProgramData) 안이면 그 이유
