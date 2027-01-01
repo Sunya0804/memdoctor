@@ -181,7 +181,7 @@ namespace MemDoctor.Tests
             // 다른 창이 잠금을 가진 상황: 세션을 건드리지 않고 이유만 남겨야 한다
             using (var other = EtwNetworkTrace.OpenOwnerLock())
             {
-                Check(other.WaitOne(0), "테스트용 잠금 획득");
+                Check(other.WaitOne(15000), "테스트용 잠금 획득"); // 동시에 도는 다른 묶음이 잠깐 쥐고 있을 수 있다
                 using (var t = new EtwNetworkTrace())
                 {
                     Check(!t.Start() && !t.Running, "잠금이 있으면 시작하지 않음");

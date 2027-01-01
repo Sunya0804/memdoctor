@@ -19,6 +19,7 @@ namespace MemDoctor.Tests
 
         static int Main(string[] args)
         {
+            Console.OutputEncoding = System.Text.Encoding.UTF8;
             outDir = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "memdoctor-backend-tests");
             Directory.CreateDirectory(outDir);
             var tests = new List<KeyValuePair<string, Action>>
